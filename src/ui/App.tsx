@@ -5,6 +5,7 @@ import {
   FilePlus,
   Send,
   ShieldCheck,
+  QrCode,
   BarChart3,
   ExternalLink,
   BookOpen,
@@ -16,6 +17,7 @@ import { BatchingStudio } from "./components/BatchingStudio";
 import { PublicationInspector } from "./components/PublicationInspector";
 import { VerificationPortal } from "./components/VerificationPortal";
 import { ExperimentDashboard } from "./components/ExperimentDashboard";
+import { QRVerificationPortal } from "./components/QRVerificationPortal";
 import { AcademicCertificate, MerkleInclusionProof, SignedBatchManifest, ArchitectureEvidence } from "../core/types";
 import { MerkleTree } from "../core/merkle";
 import { LogClusterManager } from "../services/transparency-log/log-manager";
@@ -23,7 +25,7 @@ import { generateSyntheticCertificate, createCertificateCommitment } from "../co
 import { createBatchManifest, signBatchManifest } from "../core/manifest";
 import { Wallet, keccak256, toUtf8Bytes } from "ethers";
 
-export type NavTab = "overview" | "studio" | "publisher" | "verifier" | "benchmark";
+export type NavTab = "overview" | "studio" | "publisher" | "verifier" | "qr-verifier" | "benchmark";
 
 function createInitialBatch(): {
   certificates: AcademicCertificate[];
@@ -159,6 +161,15 @@ export const App: React.FC = () => {
               <ShieldCheck size={16} /> Verifier
             </button>
             <button
+              className={`nav-tab-btn ${activeTab === "qr-verifier" ? "active" : ""}`}
+              onClick={() => setActiveTab("qr-verifier")}
+              style={{
+                borderColor: activeTab === "qr-verifier" ? undefined : "rgba(99, 102, 241, 0.4)",
+              }}
+            >
+              <QrCode size={16} color={activeTab === "qr-verifier" ? "#fff" : "#a5b4fc"} /> QR Verifier (SRMIST)
+            </button>
+            <button
               className={`nav-tab-btn ${activeTab === "benchmark" ? "active" : ""}`}
               onClick={() => setActiveTab("benchmark")}
             >
@@ -196,6 +207,8 @@ export const App: React.FC = () => {
             onLoadSample={handleResetSampleBatch}
           />
         )}
+
+        {activeTab === "qr-verifier" && <QRVerificationPortal />}
 
         {activeTab === "benchmark" && <ExperimentDashboard />}
       </main>

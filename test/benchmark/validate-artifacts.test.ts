@@ -92,6 +92,7 @@ describe("Validate Artifacts Test Suite: Negative Fixture Rejection", () => {
     const tmpFixtureDir = createTestFixture();
     const cfgPath = path.join(tmpFixtureDir, "run_config.json");
     const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    cfg.retryPolicy = cfg.retryPolicy || {};
     cfg.retryPolicy.deadlineMs = 5000; // Expected 1000ms
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
 

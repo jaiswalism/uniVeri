@@ -32,10 +32,14 @@
   "author": "Shyam Jaiswal <hello@shyamjaiswal.in>",
   "license": "UNLICENSED",
   "dependencies": {
+    "cbor-x": "^1.6.9",
     "cors": "^2.8.5",
     "ethers": "^6.13.4",
     "express": "^4.21.2",
     "fast-json-stable-stringify": "^2.1.0",
+    "jsqr": "^1.4.0",
+    "pako": "^3.0.3",
+    "qrcode": "^1.5.4",
     "tsx": "^4.23.15"
   },
   "devDependencies": {
@@ -52,6 +56,8 @@
     "@types/glob": "^8.1.0",
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.10.1",
+    "@types/pako": "^2.0.4",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^4.3.4",

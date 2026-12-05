@@ -2,6 +2,7 @@ import {
   LogInclusionProof,
   LogStatusObservation,
   SignedBatchManifest,
+  SignedRevocation,
   SignedTreeCheckpoint,
 } from "../../core/types.js";
 import { LogFailureOptions, LogStorageAccounting } from "./log-engine.js";
@@ -21,6 +22,21 @@ export class HttpLogEngineClient {
     if (operatorAddress) this.operatorAddressCache = operatorAddress;
   }
 
+  private async safeFetch(url: string, init?: RequestInit): Promise<Response> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const headers = new Headers(init?.headers || {});
+        if (attempt > 0) headers.set("Connection", "close");
+        return await fetch(url, { ...init, headers });
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+    throw lastErr;
+  }
+
   public getOperatorAddress(): string {
     return this.operatorAddressCache || "0x0000000000000000000000000000000000000000";
   }
@@ -31,7 +47,7 @@ export class HttpLogEngineClient {
 
   public async init(): Promise<void> {
     try {
-      const res = await fetch(`${this.baseUrl}/health`);
+      const res = await this.safeFetch(`${this.baseUrl}/health`);
       if (res.ok) {
         const data = await res.json();
         if (data.operatorAddress) {
@@ -46,7 +62,7 @@ export class HttpLogEngineClient {
     acknowledgedAtMs: number;
     omitted: boolean;
   }> {
-    const res = await fetch(`${this.baseUrl}/v1/manifests`, {
+    const res = await this.safeFetch(`${this.baseUrl}/v1/manifests`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(signedManifest),
@@ -64,13 +80,30 @@ export class HttpLogEngineClient {
     return await res.json();
   }
 
-  public async getInclusionProof(batchContentId: string): Promise<LogInclusionProof | null> {
-    const res = await fetch(`${this.baseUrl}/v1/proofs/${batchContentId}`);
+  public async submitRevocation(rev: SignedRevocation): Promise<{ entryIndex: number }> {
+    const res = await this.safeFetch(`${this.baseUrl}/v1/revocations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(rev),
+    });
+    if (res.status === 503) {
+      throw new Error(`Log ${this.logId} is currently UNAVAILABLE (HTTP 503) [write path]`);
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    return await res.json();
+  }
+
+  public async getInclusionProof(batchContentId: string): Promise<LogInclusionProof> {
+    const res = await this.safeFetch(`${this.baseUrl}/v1/proofs/${batchContentId}`);
     if (res.status === 503) {
       throw new Error(`Log ${this.logId} is UNAVAILABLE (HTTP 503) [read path]`);
     }
     if (res.status === 404) {
-      return null;
+      const err = await res.json().catch(() => ({ error: `Entry with batchContentId ${batchContentId} not found in log ${this.logId}` }));
+      throw new Error(err.error || `Entry with batchContentId ${batchContentId} not found in log ${this.logId}`);
     }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -79,7 +112,7 @@ export class HttpLogEngineClient {
   }
 
   public async getLatestCheckpoint(): Promise<SignedTreeCheckpoint> {
-    const res = await fetch(`${this.baseUrl}/v1/checkpoint`);
+    const res = await this.safeFetch(`${this.baseUrl}/v1/checkpoint`);
     if (res.status === 503) {
       throw new Error(`Log ${this.logId} is UNAVAILABLE (HTTP 503) [read path]`);
     }
@@ -90,9 +123,13 @@ export class HttpLogEngineClient {
   }
 
   public async getStatusObservation(batchContentId: string): Promise<LogStatusObservation> {
-    const res = await fetch(`${this.baseUrl}/v1/status/${batchContentId}`);
+    const res = await this.safeFetch(`${this.baseUrl}/v1/status/${batchContentId}`);
     if (res.status === 503) {
       throw new Error(`Log ${this.logId} is UNAVAILABLE (HTTP 503) [read path]`);
+    }
+    if (res.status === 404) {
+      const err = await res.json().catch(() => ({ error: `Log ${this.logId} omitted status observation on read path` }));
+      throw new Error(err.error || `Log ${this.logId} omitted status observation on read path`);
     }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -101,7 +138,7 @@ export class HttpLogEngineClient {
   }
 
   public async setFailureOptions(options: LogFailureOptions): Promise<void> {
-    await fetch(`${this.baseUrl}/v1/admin/fault`, {
+    await this.safeFetch(`${this.baseUrl}/v1/admin/fault`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(options),
@@ -117,11 +154,11 @@ export class HttpLogEngineClient {
   }
 
   public async reset(): Promise<void> {
-    await fetch(`${this.baseUrl}/v1/admin/reset`, { method: "POST" });
+    await this.safeFetch(`${this.baseUrl}/v1/admin/reset`, { method: "POST" });
   }
 
   public async getStorageAccounting(): Promise<LogStorageAccounting> {
-    const res = await fetch(`${this.baseUrl}/v1/metrics`);
+    const res = await this.safeFetch(`${this.baseUrl}/v1/metrics`);
     if (!res.ok) {
       return {
         entryCount: 0,
@@ -134,4 +171,3 @@ export class HttpLogEngineClient {
     return await res.json();
   }
 }
-

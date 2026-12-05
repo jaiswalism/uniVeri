@@ -51,11 +51,12 @@ describe("Milestone 3: Architecture D Smart Contract (AcademicCertificateRegistr
       schemaVersion: SCHEMA_VERSION,
     });
 
-    // Create manifest hash matching Solidity's abi.encode(...)
+    // Create manifest hash matching Solidity's domain-separated abi.encode(...)
+    const batchSchema = await registry.BATCH_SCHEMA();
     const abiCoder = ethers.AbiCoder.defaultAbiCoder();
     const encoded = abiCoder.encode(
-      ["bytes32", "bytes32", "bytes32", "address", "uint16", "uint32", "uint64"],
-      [logicalBatchId, batchContentId, merkleRoot, issuer.address, issuerKeyVersion, credentialCount, issuedAt]
+      ["bytes32", "bytes32", "bytes32", "bytes32", "address", "uint16", "uint32", "uint64"],
+      [batchSchema, logicalBatchId, batchContentId, merkleRoot, issuer.address, issuerKeyVersion, credentialCount, issuedAt]
     );
     const manifestHash = ethers.keccak256(encoded);
 
@@ -227,5 +228,68 @@ describe("Milestone 3: Architecture D Smart Contract (AcademicCertificateRegistr
 
     const [isActive] = await registry.isBatchActive(contentId);
     expect(isActive).to.be.false;
+  });
+
+  it("Should support domain-separated relayed revocation matching off-chain REVOKE_SCHEMA and reject cross-domain replay", async function () {
+    const logicalBatchId = deriveLogicalBatchId({
+      issuerId: ISSUER_ID,
+      institutionBatchNumber: 5,
+      schemaVersion: SCHEMA_VERSION,
+    });
+    const merkleRoot = ethers.keccak256(ethers.toUtf8Bytes("root_relayed_revoke"));
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const contentId = deriveBatchContentId({
+      logicalBatchId,
+      merkleRoot,
+      issuerAddress: issuer.address,
+      issuerKeyVersion: 1,
+      credentialCount: 10,
+      issuedAt,
+      schemaVersion: SCHEMA_VERSION,
+    });
+
+    await registry.connect(issuer).registerBatchDirect(logicalBatchId, contentId, merkleRoot, 1, 10, issuedAt);
+
+    const revokeSchema = await registry.REVOKE_SCHEMA();
+    const revokedAt = issuedAt + 10;
+    const reason = "Relayed institutional revocation";
+    const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+    const revokeDigest = ethers.keccak256(
+      abiCoder.encode(
+        ["bytes32", "bytes32", "bytes32", "address", "uint64", "bytes32"],
+        [revokeSchema, logicalBatchId, contentId, issuer.address, revokedAt, ethers.keccak256(ethers.toUtf8Bytes(reason))]
+      )
+    );
+    const sig = await issuer.signMessage(ethers.getBytes(revokeDigest));
+
+    // Wrong domain tag (BATCH_SCHEMA instead of REVOKE_SCHEMA) must fail
+    const batchSchema = await registry.BATCH_SCHEMA();
+    const wrongDomainDigest = ethers.keccak256(
+      abiCoder.encode(
+        ["bytes32", "bytes32", "bytes32", "address", "uint64", "bytes32"],
+        [batchSchema, logicalBatchId, contentId, issuer.address, revokedAt, ethers.keccak256(ethers.toUtf8Bytes(reason))]
+      )
+    );
+    const wrongSig = await issuer.signMessage(ethers.getBytes(wrongDomainDigest));
+    await expect(
+      registry.connect(unauthorized)["revokeBatch(bytes32,bytes32,uint64,string,bytes)"](
+        logicalBatchId,
+        contentId,
+        revokedAt,
+        reason,
+        wrongSig
+      )
+    ).to.be.revertedWithCustomError(registry, "Unauthorized");
+
+    // Genuine domain-separated relayed revocation succeeds from permissionless thirdParty
+    await registry.connect(unauthorized)["revokeBatch(bytes32,bytes32,uint64,string,bytes)"](
+      logicalBatchId,
+      contentId,
+      revokedAt,
+      reason,
+      sig
+    );
+    const batchAfter = await registry.getBatch(contentId);
+    expect(batchAfter.status).to.equal(2);
   });
 });

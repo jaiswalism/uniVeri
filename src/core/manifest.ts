@@ -4,6 +4,9 @@ import { BatchManifest, SchemaVersion, SignedBatchManifest, SignedRevocation } f
 
 const CURRENT_SCHEMA_VERSION: SchemaVersion = "1.0.0";
 
+export const BATCH_SCHEMA = keccak256(toUtf8Bytes("UNIVERI_BATCH_V1"));
+export const REVOKE_SCHEMA = keccak256(toUtf8Bytes("UNIVERI_REVOKE_V1"));
+
 /**
  * Constructs a canonical BatchManifest object
  */
@@ -54,8 +57,9 @@ export function createBatchManifest(params: {
 export function computeSolidityManifestHash(manifest: BatchManifest): string {
   const abiCoder = ethers.AbiCoder.defaultAbiCoder();
   const encoded = abiCoder.encode(
-    ["bytes32", "bytes32", "bytes32", "address", "uint16", "uint32", "uint64"],
+    ["bytes32", "bytes32", "bytes32", "bytes32", "address", "uint16", "uint32", "uint64"],
     [
+      BATCH_SCHEMA,
       manifest.logicalBatchId,
       manifest.batchContentId,
       manifest.merkleRoot,
@@ -180,8 +184,8 @@ export function computeRevocationDigest(rev: Omit<SignedRevocation, "signature">
   const abiCoder = ethers.AbiCoder.defaultAbiCoder();
   return keccak256(
     abiCoder.encode(
-      ["bytes32", "bytes32", "address", "uint64", "bytes32"],
-      [rev.logicalBatchId, rev.batchContentId, rev.issuerAddress, rev.revokedAt, keccak256(toUtf8Bytes(rev.reason))]
+      ["bytes32", "bytes32", "bytes32", "address", "uint64", "bytes32"],
+      [REVOKE_SCHEMA, rev.logicalBatchId, rev.batchContentId, rev.issuerAddress, rev.revokedAt, keccak256(toUtf8Bytes(rev.reason))]
     )
   );
 }

@@ -33,6 +33,10 @@ contract AcademicCertificateRegistry {
         uint256 registeredAt;
     }
 
+    // Domain-separation tags preventing cross-type signature replay across C1, C2, and D
+    bytes32 public constant BATCH_SCHEMA = keccak256("UNIVERI_BATCH_V1");
+    bytes32 public constant REVOKE_SCHEMA = keccak256("UNIVERI_REVOKE_V1");
+
     // Registry owner / governance
     address public owner;
 
@@ -153,9 +157,10 @@ contract AcademicCertificateRegistry {
             revert LogicalBatchConflict();
         }
 
-        // 4. Verify Institutional Signature over Manifest hash
+        // 4. Verify Institutional Signature over domain-separated Manifest hash
         bytes32 manifestHash = keccak256(
             abi.encode(
+                BATCH_SCHEMA,
                 logicalBatchId,
                 batchContentId,
                 merkleRoot,
@@ -253,7 +258,52 @@ contract AcademicCertificateRegistry {
     }
 
     /**
-     * @notice Revoke a batch via institutional signature or direct authorized caller
+     * @notice Revoke a batch via domain-separated institutional signature (relayed) or direct authorized caller
+     */
+    function revokeBatch(
+        bytes32 logicalBatchId,
+        bytes32 batchContentId,
+        uint64 revokedAt,
+        string calldata reason,
+        bytes calldata revocationSignature
+    ) external {
+        BatchRecord storage record = batchesByContentId[batchContentId];
+        if (record.status == BatchStatus.NONE) revert BatchNotFound();
+        if (record.status == BatchStatus.REVOKED) revert BatchAlreadyRevoked();
+        if (record.logicalBatchId != logicalBatchId) revert LogicalBatchConflict();
+
+        if (msg.sender != record.issuerAddress && msg.sender != owner) {
+            bytes32 revokeHash = toEthSignedMessageHash(
+                keccak256(
+                    abi.encode(
+                        REVOKE_SCHEMA,
+                        logicalBatchId,
+                        batchContentId,
+                        record.issuerAddress,
+                        revokedAt,
+                        keccak256(bytes(reason))
+                    )
+                )
+            );
+            address recovered = recoverSigner(revokeHash, revocationSignature);
+            if (recovered != record.issuerAddress) {
+                revert Unauthorized();
+            }
+        }
+
+        record.status = BatchStatus.REVOKED;
+
+        emit BatchRevoked(
+            logicalBatchId,
+            batchContentId,
+            record.issuerAddress,
+            reason,
+            block.timestamp
+        );
+    }
+
+    /**
+     * @notice Legacy compact relayed revocation with domain-separated REVOKE_SCHEMA
      */
     function revokeBatch(
         bytes32 logicalBatchId,
@@ -263,11 +313,12 @@ contract AcademicCertificateRegistry {
         BatchRecord storage record = batchesByContentId[batchContentId];
         if (record.status == BatchStatus.NONE) revert BatchNotFound();
         if (record.status == BatchStatus.REVOKED) revert BatchAlreadyRevoked();
+        if (record.logicalBatchId != logicalBatchId) revert LogicalBatchConflict();
 
         // Verify authorization: caller must be issuer, owner, or provide valid issuer signature
         if (msg.sender != record.issuerAddress && msg.sender != owner) {
             bytes32 revokeHash = toEthSignedMessageHash(
-                keccak256(abi.encode("REVOKE", logicalBatchId, batchContentId))
+                keccak256(abi.encode(REVOKE_SCHEMA, logicalBatchId, batchContentId, record.issuerAddress))
             );
             address recovered = recoverSigner(revokeHash, revocationSignature);
             if (recovered != record.issuerAddress) {

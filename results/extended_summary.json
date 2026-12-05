@@ -1,0 +1,270 @@
+{
+  "generatedAt": "2026-12-05T12:11:22.273Z",
+  "gasBaseline": {
+    "deployGas": 53000,
+    "registerIssuerGas": 61965,
+    "byK": {
+      "K=1": {
+        "samples": [
+          294375,
+          294375,
+          294391,
+          294403,
+          328579
+        ],
+        "minGas": 294375,
+        "medianGas": 294391,
+        "maxGas": 328579,
+        "amortizedGasPerCert": 294391,
+        "calldataBytes": 388,
+        "eventBytes": 224
+      },
+      "K=100": {
+        "samples": [
+          294363,
+          294375,
+          294391,
+          294391,
+          294391
+        ],
+        "minGas": 294363,
+        "medianGas": 294391,
+        "maxGas": 294391,
+        "amortizedGasPerCert": 2943.91,
+        "calldataBytes": 388,
+        "eventBytes": 224
+      },
+      "K=1000": {
+        "samples": [
+          294363,
+          294375,
+          294391,
+          294403,
+          294403
+        ],
+        "minGas": 294363,
+        "medianGas": 294391,
+        "maxGas": 294403,
+        "amortizedGasPerCert": 294.39,
+        "calldataBytes": 388,
+        "eventBytes": 224
+      },
+      "K=10000": {
+        "samples": [
+          294363,
+          294387,
+          294403,
+          294415,
+          294415
+        ],
+        "minGas": 294363,
+        "medianGas": 294403,
+        "maxGas": 294415,
+        "amortizedGasPerCert": 29.44,
+        "calldataBytes": 388,
+        "eventBytes": 224
+      }
+    },
+    "registerBatchDirectK1Gas": 287945,
+    "revokeBatchDirectGas": 35850,
+    "revokeBatchRelayedDomainSeparatedGas": 45652
+  },
+  "extendedFaults": {
+    "C2-F4": {
+      "trials": 100,
+      "successes": 0,
+      "ps": 0,
+      "ci95": [
+        0,
+        0.0362
+      ],
+      "medianSuccessLatencyMs": null,
+      "medianEffectiveOrLateLatencyMs": null
+    },
+    "D-F2b": {
+      "trials": 100,
+      "successes": 89,
+      "ps": 0.89,
+      "ci95": [
+        0.8117,
+        0.9438
+      ],
+      "medianSuccessLatencyMs": 1990.86,
+      "medianEffectiveOrLateLatencyMs": 2217.2
+    },
+    "D-F4": {
+      "trials": 100,
+      "successes": 0,
+      "ps": 0,
+      "ci95": [
+        0,
+        0.0362
+      ],
+      "medianSuccessLatencyMs": null,
+      "medianEffectiveOrLateLatencyMs": null
+    },
+    "D-F5": {
+      "trials": 100,
+      "successes": 0,
+      "ps": 0,
+      "ci95": [
+        0,
+        0.0362
+      ],
+      "medianSuccessLatencyMs": null,
+      "medianEffectiveOrLateLatencyMs": null
+    }
+  },
+  "stallSweep": {
+    "0s": {
+      "trials": 30,
+      "successes": 30,
+      "ps5s": 1,
+      "ci95": [
+        0.8843,
+        1
+      ]
+    },
+    "2s": {
+      "trials": 30,
+      "successes": 30,
+      "ps5s": 1,
+      "ci95": [
+        0.8843,
+        1
+      ]
+    },
+    "4s": {
+      "trials": 30,
+      "successes": 28,
+      "ps5s": 0.9333,
+      "ci95": [
+        0.7793,
+        0.9918
+      ]
+    },
+    "6s": {
+      "trials": 30,
+      "successes": 27,
+      "ps5s": 0.9,
+      "ci95": [
+        0.7347,
+        0.9789
+      ]
+    },
+    "8s": {
+      "trials": 30,
+      "successes": 26,
+      "ps5s": 0.8667,
+      "ci95": [
+        0.6928,
+        0.9624
+      ]
+    },
+    "10s": {
+      "trials": 30,
+      "successes": 26,
+      "ps5s": 0.8667,
+      "ci95": [
+        0.6928,
+        0.9624
+      ]
+    }
+  },
+  "eaFar": {
+    "C1-F1": {
+      "totalQueries": 20,
+      "eaRate": 0,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    },
+    "C1-F2": {
+      "totalQueries": 20,
+      "eaRate": 0,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    },
+    "C2-F1": {
+      "totalQueries": 20,
+      "eaRate": 1,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    },
+    "C2-F2": {
+      "totalQueries": 20,
+      "eaRate": 1,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    },
+    "C2-F4": {
+      "totalQueries": 20,
+      "eaRate": 0,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    },
+    "D-F1": {
+      "totalQueries": 20,
+      "eaRate": 0,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    },
+    "D-F2b": {
+      "totalQueries": 20,
+      "eaRate": 0,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    },
+    "D-F4": {
+      "totalQueries": 20,
+      "eaRate": 1,
+      "revokedQueries": 10,
+      "farOnRevoked": 1,
+      "farCi95": [
+        0.6915,
+        1
+      ]
+    },
+    "D-F5": {
+      "totalQueries": 20,
+      "eaRate": 0,
+      "revokedQueries": 10,
+      "farOnRevoked": 0,
+      "farCi95": [
+        0,
+        0.3085
+      ]
+    }
+  },
+  "clopperPearsonExample0of10": [
+    0,
+    0.3085
+  ]
+}

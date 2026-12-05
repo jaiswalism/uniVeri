@@ -1,0 +1,69 @@
+{
+  "deployGas": 53000,
+  "registerIssuerGas": 61965,
+  "byK": {
+    "K=1": {
+      "samples": [
+        294375,
+        294375,
+        294391,
+        294403,
+        328579
+      ],
+      "minGas": 294375,
+      "medianGas": 294391,
+      "maxGas": 328579,
+      "amortizedGasPerCert": 294391,
+      "calldataBytes": 388,
+      "eventBytes": 224
+    },
+    "K=100": {
+      "samples": [
+        294363,
+        294375,
+        294391,
+        294391,
+        294391
+      ],
+      "minGas": 294363,
+      "medianGas": 294391,
+      "maxGas": 294391,
+      "amortizedGasPerCert": 2943.91,
+      "calldataBytes": 388,
+      "eventBytes": 224
+    },
+    "K=1000": {
+      "samples": [
+        294363,
+        294375,
+        294391,
+        294403,
+        294403
+      ],
+      "minGas": 294363,
+      "medianGas": 294391,
+      "maxGas": 294403,
+      "amortizedGasPerCert": 294.39,
+      "calldataBytes": 388,
+      "eventBytes": 224
+    },
+    "K=10000": {
+      "samples": [
+        294363,
+        294387,
+        294403,
+        294415,
+        294415
+      ],
+      "minGas": 294363,
+      "medianGas": 294403,
+      "maxGas": 294415,
+      "amortizedGasPerCert": 29.44,
+      "calldataBytes": 388,
+      "eventBytes": 224
+    }
+  },
+  "registerBatchDirectK1Gas": 287945,
+  "revokeBatchDirectGas": 35850,
+  "revokeBatchRelayedDomainSeparatedGas": 45652
+}

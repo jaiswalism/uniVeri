@@ -1,19 +1,22 @@
 import http from "http";
-import net from "net";
+import { keccak256 } from "ethers";
 
 /**
- * Fault D-F5: RPC Proxy Outage / Network Drop
- * A high-performance intercepting proxy running between the client and Besu.
+ * Fault D-F1 / D-F5: RPC Proxy Outage / Transaction Drop
+ * An intercepting HTTP JSON-RPC proxy running between the client and Besu.
  * Supports programmable faults:
- *  - connectionDrop: immediately destroys client socket (ECONNRESET)
- *  - connectionRefusal: refuses HTTP connections (503 / socket close)
- *  - latencyJitter: injects configurable latency before forwarding
+ *  - refuseConnections: refuses HTTP connections (503) -> D-F1
+ *  - dropConnections: immediately destroys client socket (ECONNRESET) -> D-F1
+ *  - dropSendRawTx: intercepts eth_sendRawTransaction, returns synthetic txHash, and discards payload -> D-F5
+ *  - latencyMs: injects configurable latency before forwarding
  */
 export class BesuRpcProxy {
   private server: http.Server | null = null;
+  public droppedTxCount = 0;
   public faultState = {
     dropConnections: false,
     refuseConnections: false,
+    dropSendRawTx: false,
     latencyMs: 0,
   };
 
@@ -28,7 +31,7 @@ export class BesuRpcProxy {
       this.server = http.createServer((req, res) => {
         if (this.faultState.refuseConnections) {
           res.writeHead(503, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "RPC proxy: service unavailable (controlled fault D-F5)" }));
+          res.end(JSON.stringify({ error: "RPC proxy: service unavailable (controlled fault D-F1)" }));
           return;
         }
 
@@ -37,38 +40,72 @@ export class BesuRpcProxy {
           return;
         }
 
-        const forward = () => {
-          const proxyReq = http.request(
-            {
-              host: this.targetHost,
-              port: this.targetPort,
-              path: req.url,
-              method: req.method,
-              headers: req.headers,
-            },
-            (proxyRes) => {
-              res.writeHead(proxyRes.statusCode || 200, proxyRes.headers);
-              proxyRes.pipe(res, { end: true });
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const rawBody = Buffer.concat(chunks);
+
+          if (this.faultState.dropSendRawTx && req.method === "POST") {
+            try {
+              const parsed = JSON.parse(rawBody.toString("utf8"));
+              const items = Array.isArray(parsed) ? parsed : [parsed];
+              const hasSendRaw = items.some((it: any) => it?.method === "eth_sendRawTransaction");
+              if (hasSendRaw) {
+                const respondSynthetic = (item: any) => {
+                  if (item?.method === "eth_sendRawTransaction") {
+                    this.droppedTxCount++;
+                    const rawTx = item?.params?.[0] || "0x00";
+                    const syntheticHash = keccak256(rawTx);
+                    return { jsonrpc: "2.0", id: item.id ?? 1, result: syntheticHash };
+                  }
+                  return { jsonrpc: "2.0", id: item?.id ?? 1, result: null };
+                };
+                const payload = Array.isArray(parsed) ? items.map(respondSynthetic) : respondSynthetic(parsed);
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(payload));
+                return;
+              }
+            } catch {
+              // Fall through to normal forwarding on non-JSON bodies
             }
-          );
+          }
 
-          proxyReq.on("error", (err) => {
-            res.writeHead(502, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "Proxy forwarding error: " + err.message }));
-          });
+          const forward = () => {
+            const headers = { ...req.headers };
+            headers["content-length"] = String(rawBody.length);
+            const proxyReq = http.request(
+              {
+                host: this.targetHost,
+                port: this.targetPort,
+                path: req.url,
+                method: req.method,
+                headers,
+              },
+              (proxyRes) => {
+                res.writeHead(proxyRes.statusCode || 200, proxyRes.headers);
+                proxyRes.pipe(res, { end: true });
+              }
+            );
 
-          req.pipe(proxyReq, { end: true });
-        };
+            proxyReq.on("error", (err) => {
+              res.writeHead(502, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "Proxy forwarding error: " + err.message }));
+            });
 
-        if (this.faultState.latencyMs > 0) {
-          setTimeout(forward, this.faultState.latencyMs);
-        } else {
-          forward();
-        }
+            proxyReq.write(rawBody);
+            proxyReq.end();
+          };
+
+          if (this.faultState.latencyMs > 0) {
+            setTimeout(forward, this.faultState.latencyMs);
+          } else {
+            forward();
+          }
+        });
       });
 
       this.server.listen(this.proxyPort, "0.0.0.0", () => {
-        console.log(`[Fault D-F5 Proxy] Listening on port ${this.proxyPort} -> Target ${this.targetHost}:${this.targetPort}`);
+        console.log(`[Fault Proxy] Listening on port ${this.proxyPort} -> Target ${this.targetHost}:${this.targetPort}`);
         resolve();
       });
     });
@@ -76,7 +113,6 @@ export class BesuRpcProxy {
 
   public setFault(fault: Partial<typeof this.faultState>) {
     Object.assign(this.faultState, fault);
-    console.log(`[Fault D-F5 Proxy] Updated fault state:`, this.faultState);
   }
 
   public stop(): Promise<void> {
@@ -96,4 +132,3 @@ if (process.argv[1]?.includes("fault-d-f5-rpc-proxy")) {
     console.log("Press Ctrl+C to terminate proxy.");
   });
 }
-

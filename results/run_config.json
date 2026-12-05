@@ -13,10 +13,119 @@
     "requestTimeoutSeconds": 4,
     "chainId": 1337,
     "rpcEndpoint": "http://127.0.0.1:8545",
-    "contractAddress": "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+    "contractAddress": "0xB7f8BC63BbcaD18155201308C8f3540b07f84F5e"
   },
+  "quorumRequirement": "2-of-3",
+  "retryPolicy": {
+    "maxAttempts": 3,
+    "deadlineMs": 1000,
+    "dDeadlineMs": 5000,
+    "initialBackoffMs": 10,
+    "backoffMultiplier": 2
+  },
+  "warmup": {
+    "count": 3,
+    "workload": "did:edu:univeri-testbed (3 batches across C1, C2, D)",
+    "purpose": "Prime EVM JIT, JSON serializers, and Besu block pipeline"
+  },
+  "executionOrderSchedule": [
+    {
+      "repetition": 1,
+      "order": [
+        "C1",
+        "C2",
+        "D"
+      ]
+    },
+    {
+      "repetition": 2,
+      "order": [
+        "C2",
+        "D",
+        "C1"
+      ]
+    },
+    {
+      "repetition": 3,
+      "order": [
+        "D",
+        "C1",
+        "C2"
+      ]
+    },
+    {
+      "repetition": 4,
+      "order": [
+        "C1",
+        "C2",
+        "D"
+      ]
+    },
+    {
+      "repetition": 5,
+      "order": [
+        "C2",
+        "D",
+        "C1"
+      ]
+    },
+    {
+      "repetition": 6,
+      "order": [
+        "D",
+        "C1",
+        "C2"
+      ]
+    },
+    {
+      "repetition": 7,
+      "order": [
+        "C1",
+        "C2",
+        "D"
+      ]
+    },
+    {
+      "repetition": 8,
+      "order": [
+        "C2",
+        "D",
+        "C1"
+      ]
+    },
+    {
+      "repetition": 9,
+      "order": [
+        "D",
+        "C1",
+        "C2"
+      ]
+    },
+    {
+      "repetition": 10,
+      "order": [
+        "C1",
+        "C2",
+        "D"
+      ]
+    }
+  ],
+  "fixed50kInput": {
+    "issuerId": "did:edu:univeri-testbed",
+    "issuerAddress": "0xCc269b166cfb1c81382e016DA2DdBECd0feE8e07",
+    "datasetHash": "0x21f3895b84e0b10e690e0a78f32b8fe8db15776cdc9cb3c1a3b513f161dcca3f"
+  },
+  "statisticalMethod": "Student's t-distribution on run-level repetition means + Clopper-Pearson binomial 95% CI",
   "cgroupResourceCollection": true,
   "totalWorkloadRuns": 240,
   "totalScheduledBatchTrials": 20850,
-  "timestamp": "2026-11-05T01:18:38.792Z"
+  "companionArtifactHashes": {
+    "publication_trials.csv": "ccdb3252b004bcea7e4a9bffd6e86098303a05a06b4dab518063b17af63607fa",
+    "verification_queries.csv": "4bf10a2efb6ad4f69272502b47269f2aca5cdb3f71462834abccdb92a68b7adf",
+    "resource_measurements.csv": "878fe4a0e926cd1548f45003987b53a48a9d292ecd6332a645c675b34a42f852",
+    "correctness_tests.csv": "d02189919a0219db7ac3c14f059141fda0188b8cbeae217d06ac8cb19c81a3a0",
+    "publication_traces.json": "5286e4f5fd2f0fb28903b8c1c5a14d7f82a64d7f64c13ea2a383b20f411da9ec",
+    "statistical_summary.json": "df05f2bc96ee89fadc59ca3194945bf5b656e44234d3bdc816c4bf3639cd3930"
+  },
+  "timestamp": "2026-12-05T11:46:52.603Z"
 }

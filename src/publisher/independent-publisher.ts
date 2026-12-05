@@ -594,6 +594,9 @@ export class IndependentPublisher {
       try {
         receipt = await this.guarded(ctx, "WAIT_RECEIPT", "registry", async () => {
           for (;;) {
+            if (performance.now() >= ctx.deadlineAtMs) {
+              throw new DeadlineExceededError("WAIT_RECEIPT", this.config.deadlineMs);
+            }
             const r = await provider.getTransactionReceipt(tx.hash);
             if (r) return r;
             await sleep(this.config.pollIntervalMs);
@@ -638,6 +641,9 @@ export class IndependentPublisher {
       // 3. Confirmation-qualified, explicit-block state read through the trusted adapter
       const evidence: DEvidence = await this.guarded(ctx, "READ_CONFIRMED_STATE", "registry", async () => {
         for (;;) {
+          if (performance.now() >= ctx.deadlineAtMs) {
+            throw new DeadlineExceededError("READ_CONFIRMED_STATE", this.config.deadlineMs);
+          }
           const head = await provider.getBlockNumber();
           if (head >= Number(receipt.blockNumber) + adapter.getConfirmationDepth() - 1) break;
           await sleep(this.config.pollIntervalMs);

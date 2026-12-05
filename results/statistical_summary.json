@@ -1,6 +1,6 @@
 {
   "specVersion": "2026-10-04",
-  "generatedAt": "2026-10-03T22:51:07.937Z",
+  "generatedAt": "2026-12-05T11:46:52.574Z",
   "workloads": {
     "W1": {
       "C1": {
@@ -8,14 +8,14 @@
         "successTrials": 100,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 49.517,
-          "stdDev": 3.775,
+          "mean": 72.089,
+          "stdDev": 4.847,
           "ci95": [
-            46.817,
-            52.217
+            68.622,
+            75.556
           ],
-          "median": 48.39,
-          "p95": 58.61
+          "median": 68.62,
+          "p95": 99.13
         }
       },
       "C2": {
@@ -23,14 +23,14 @@
         "successTrials": 100,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 52.482,
-          "stdDev": 3.418,
+          "mean": 51.955,
+          "stdDev": 5.177,
           "ci95": [
-            50.037,
-            54.926
+            48.253,
+            55.658
           ],
-          "median": 51.02,
-          "p95": 63.55
+          "median": 49.2,
+          "p95": 74.6
         }
       },
       "D": {
@@ -38,14 +38,14 @@
         "successTrials": 100,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 23.147,
-          "stdDev": 2.13,
+          "mean": 1400.588,
+          "stdDev": 374.062,
           "ci95": [
-            21.624,
-            24.671
+            1133.019,
+            1668.157
           ],
-          "median": 22.64,
-          "p95": 28.06
+          "median": 1393.13,
+          "p95": 2157.99
         }
       }
     },
@@ -55,14 +55,14 @@
         "successTrials": 1000,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 51.301,
-          "stdDev": 2.561,
+          "mean": 65.798,
+          "stdDev": 1.315,
           "ci95": [
-            49.469,
-            53.132
+            64.858,
+            66.738
           ],
-          "median": 49.73,
-          "p95": 62.66
+          "median": 62.21,
+          "p95": 87.43
         }
       },
       "C2": {
@@ -70,14 +70,14 @@
         "successTrials": 1000,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 59.562,
-          "stdDev": 4.124,
+          "mean": 48,
+          "stdDev": 1.315,
           "ci95": [
-            56.612,
-            62.512
+            47.06,
+            48.94
           ],
-          "median": 57.44,
-          "p95": 78.88
+          "median": 45.06,
+          "p95": 65.1
         }
       },
       "D": {
@@ -85,14 +85,14 @@
         "successTrials": 1000,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 23.746,
-          "stdDev": 2.314,
+          "mean": 1060.406,
+          "stdDev": 154.852,
           "ci95": [
-            22.091,
-            25.402
+            949.639,
+            1171.173
           ],
-          "median": 22.3,
-          "p95": 31.18
+          "median": 970.19,
+          "p95": 1863.13
         }
       }
     },
@@ -102,29 +102,29 @@
         "successTrials": 5000,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 58.984,
-          "stdDev": 2.834,
+          "mean": 69.216,
+          "stdDev": 4.21,
           "ci95": [
-            56.957,
-            61.011
+            66.204,
+            72.227
           ],
-          "median": 57.63,
-          "p95": 73.77
+          "median": 67.71,
+          "p95": 91.76
         }
       },
       "C2": {
         "totalTrials": 5000,
-        "successTrials": 5000,
-        "successRatePct": 100,
+        "successTrials": 4997,
+        "successRatePct": 99.94,
         "latencyMs": {
-          "mean": 79.284,
-          "stdDev": 4.058,
+          "mean": 53.422,
+          "stdDev": 3.453,
           "ci95": [
-            76.381,
-            82.187
+            50.952,
+            55.892
           ],
-          "median": 79.08,
-          "p95": 106.76
+          "median": 50.81,
+          "p95": 75.27
         }
       },
       "D": {
@@ -132,14 +132,14 @@
         "successTrials": 5000,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 22.057,
-          "stdDev": 1.169,
+          "mean": 995.717,
+          "stdDev": 48.117,
           "ci95": [
-            21.221,
-            22.893
+            961.298,
+            1030.135
           ],
-          "median": 21.58,
-          "p95": 25.57
+          "median": 942.11,
+          "p95": 1582.14
         }
       }
     },
@@ -149,14 +149,14 @@
         "successTrials": 100,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 47.141,
-          "stdDev": 0.812,
+          "mean": 63.765,
+          "stdDev": 4.613,
           "ci95": [
-            46.56,
-            47.722
+            60.465,
+            67.065
           ],
-          "median": 46.35,
-          "p95": 53.14
+          "median": 59.7,
+          "p95": 87.12
         }
       },
       "C2": {
@@ -164,14 +164,14 @@
         "successTrials": 100,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 49.657,
-          "stdDev": 1.315,
+          "mean": 48.177,
+          "stdDev": 1.89,
           "ci95": [
-            48.716,
-            50.598
+            46.825,
+            49.529
           ],
-          "median": 49.17,
-          "p95": 55.87
+          "median": 44.76,
+          "p95": 69.94
         }
       },
       "D": {
@@ -179,14 +179,14 @@
         "successTrials": 100,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 20.612,
-          "stdDev": 0.235,
+          "mean": 1211.518,
+          "stdDev": 121.795,
           "ci95": [
-            20.444,
-            20.78
+            1124.398,
+            1298.639
           ],
-          "median": 20.5,
-          "p95": 22.77
+          "median": 1255.78,
+          "p95": 1609.54
         }
       }
     },
@@ -196,14 +196,14 @@
         "successTrials": 500,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 47.298,
-          "stdDev": 0.91,
+          "mean": 62.519,
+          "stdDev": 1.325,
           "ci95": [
-            46.647,
-            47.949
+            61.571,
+            63.467
           ],
-          "median": 46.6,
-          "p95": 51.85
+          "median": 59.34,
+          "p95": 80.07
         }
       },
       "C2": {
@@ -211,14 +211,14 @@
         "successTrials": 500,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 51.626,
-          "stdDev": 0.781,
+          "mean": 47.037,
+          "stdDev": 0.968,
           "ci95": [
-            51.067,
-            52.185
+            46.345,
+            47.73
           ],
-          "median": 50.93,
-          "p95": 58.75
+          "median": 44.09,
+          "p95": 62.49
         }
       },
       "D": {
@@ -226,14 +226,14 @@
         "successTrials": 500,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 20.551,
-          "stdDev": 0.366,
+          "mean": 1022.951,
+          "stdDev": 99.31,
           "ci95": [
-            20.289,
-            20.813
+            951.914,
+            1093.989
           ],
-          "median": 20.25,
-          "p95": 22.96
+          "median": 960.4,
+          "p95": 1784.13
         }
       }
     },
@@ -243,14 +243,14 @@
         "successTrials": 50,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 46.46,
-          "stdDev": 0.901,
+          "mean": 72.051,
+          "stdDev": 5.122,
           "ci95": [
-            45.816,
-            47.104
+            68.387,
+            75.715
           ],
-          "median": 46.04,
-          "p95": 49.88
+          "median": 71.224,
+          "p95": 85.435
         }
       },
       "C2": {
@@ -258,14 +258,14 @@
         "successTrials": 50,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 48.985,
-          "stdDev": 1.449,
+          "mean": 48.642,
+          "stdDev": 2.732,
           "ci95": [
-            47.948,
-            50.022
+            46.688,
+            50.596
           ],
-          "median": 48.25,
-          "p95": 53.76
+          "median": 47.873,
+          "p95": 58.364
         }
       },
       "D": {
@@ -273,14 +273,14 @@
         "successTrials": 50,
         "successRatePct": 100,
         "latencyMs": {
-          "mean": 20.426,
-          "stdDev": 0.569,
+          "mean": 943.377,
+          "stdDev": 51.783,
           "ci95": [
-            20.02,
-            20.833
+            906.336,
+            980.418
           ],
-          "median": 20.32,
-          "p95": 22.13
+          "median": 1012.587,
+          "p95": 1127.187
         }
       }
     }
@@ -293,6 +293,7 @@
       "outcomes": {
         "SUCCESS": 0,
         "TIMEOUT": 0,
+        "REJECTED": 0,
         "INFRASTRUCTURE_ERROR": 100,
         "INSUFFICIENT_EVIDENCE": 0
       },
@@ -312,8 +313,9 @@
       "outcomes": {
         "SUCCESS": 0,
         "TIMEOUT": 0,
-        "INFRASTRUCTURE_ERROR": 0,
-        "INSUFFICIENT_EVIDENCE": 100
+        "REJECTED": 0,
+        "INFRASTRUCTURE_ERROR": 3,
+        "INSUFFICIENT_EVIDENCE": 97
       },
       "retrievalQueryCount": 10,
       "retrievalOutcome": {
@@ -331,6 +333,7 @@
       "outcomes": {
         "SUCCESS": 100,
         "TIMEOUT": 0,
+        "REJECTED": 0,
         "INFRASTRUCTURE_ERROR": 0,
         "INSUFFICIENT_EVIDENCE": 0
       },
@@ -350,6 +353,7 @@
       "outcomes": {
         "SUCCESS": 100,
         "TIMEOUT": 0,
+        "REJECTED": 0,
         "INFRASTRUCTURE_ERROR": 0,
         "INSUFFICIENT_EVIDENCE": 0
       },
@@ -369,6 +373,7 @@
       "outcomes": {
         "SUCCESS": 0,
         "TIMEOUT": 0,
+        "REJECTED": 0,
         "INFRASTRUCTURE_ERROR": 100,
         "INSUFFICIENT_EVIDENCE": 0
       },
@@ -386,8 +391,9 @@
       "description": "Transaction processing delayed past deadline",
       "publicationTrialCount": 100,
       "outcomes": {
-        "SUCCESS": 0,
-        "TIMEOUT": 100,
+        "SUCCESS": 92,
+        "TIMEOUT": 8,
+        "REJECTED": 0,
         "INFRASTRUCTURE_ERROR": 0,
         "INSUFFICIENT_EVIDENCE": 0
       },

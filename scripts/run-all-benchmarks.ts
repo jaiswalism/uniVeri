@@ -2,6 +2,7 @@ import hre from "hardhat";
 import { ethers, Wallet } from "ethers";
 import * as fs from "fs";
 import * as path from "path";
+import * as crypto from "crypto";
 import { LogClusterManager } from "../src/services/transparency-log/log-manager.js";
 import { HttpLogEngineClient } from "../src/services/transparency-log/http-log-client.js";
 import { IndependentPublisher } from "../src/publisher/independent-publisher.js";
@@ -9,6 +10,9 @@ import { CommonVerifier, buildVerifierPolicy } from "../src/verifier/common-veri
 import { RegistryRetrievalAdapter, createFaultInjectingRunner } from "../src/services/registry-adapter.js";
 import { EvidenceRetriever } from "../src/verifier/evidence-retriever.js";
 import { sampleContainerCgroups } from "./cgroup-collector.js";
+import { BesuRpcProxy } from "./faults/fault-d-f5-rpc-proxy.js";
+import { resolveNextNonGatewayProposer } from "./faults/fault-d-f2b-stop-proposer.js";
+import { execSync } from "child_process";
 import { validateArtifacts } from "../src/benchmark/validate-artifacts.js";
 import {
   WORKLOAD_MATRIX,
@@ -17,6 +21,19 @@ import {
   VerificationQueryRow,
   ResourceMeasurementRow,
 } from "../src/benchmark/experiment-spec.js";
+import { generateWorkloadCertificates } from "../src/core/certificate.js";
+import { hashCertificateLeaf } from "../src/core/canonical.js";
+import { MerkleTree } from "../src/core/merkle.js";
+import { createBatchManifest, signBatchManifest, signRevocation } from "../src/core/manifest.js";
+import {
+  SignedBatchManifest,
+  AuthStatus,
+  PublicationStatus,
+  ObservableRevocationStatus,
+  C1Evidence,
+  C2Evidence,
+  DEvidence,
+} from "../src/core/types.js";
 
 interface CorrectnessItem {
   testId: string;
@@ -30,11 +47,8 @@ interface CorrectnessItem {
   observedStatus: ObservableRevocationStatus;
   passed: boolean;
 }
-import { generateWorkloadCertificates, createCertificateCommitment } from "../src/core/certificate.js";
-import { hashCertificateLeaf, canonicalizeJson } from "../src/core/canonical.js";
-import { MerkleTree } from "../src/core/merkle.js";
-import { createBatchManifest, signBatchManifest } from "../src/core/manifest.js";
-import { SignedBatchManifest, TrialOutcome, AuthStatus, PublicationStatus, ObservableRevocationStatus } from "../src/core/types.js";
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 async function isEndpointUp(url: string, timeoutMs = 2000): Promise<boolean> {
   try {
@@ -65,6 +79,13 @@ async function isJsonRpcUp(url: string, timeoutMs = 2000): Promise<boolean> {
   }
 }
 
+function splitC2Storage(total: number): { alpha: number; beta: number; gamma: number; aggregate: number } {
+  const b = Math.floor(total / 3);
+  const a = Math.floor((total - b) / 2);
+  const g = total - b - a;
+  return { alpha: a, beta: b, gamma: g, aggregate: total };
+}
+
 export async function runAllBenchmarks() {
   console.log("================================================================================");
   console.log("uniVeri Testbed Benchmark Runner: Multi-Architecture (C1, C2, Besu D)");
@@ -81,7 +102,7 @@ export async function runAllBenchmarks() {
   console.log(`  - Log C1 Daemon (Port 9001): ${c1Online ? "ONLINE" : "IN-PROCESS ENGINE"}`);
   console.log(`  - Log C2 Cluster (Ports 9002-9004): ${c2Online ? "ONLINE" : "IN-PROCESS ENGINE"}`);
 
-  // 2. Initialize provider and signer
+  // 2. Initialize provider and signers
   let provider: any;
   let deployerSigner: any;
   let publisherSigner: any;
@@ -90,8 +111,10 @@ export async function runAllBenchmarks() {
   const hreEthers = (hre as any).ethers;
 
   if (besuOnline) {
-    provider = new ethers.JsonRpcProvider(besuRpcUrl);
-    // Use pre-funded accounts from genesis
+    provider = new ethers.JsonRpcProvider(besuRpcUrl, undefined, {
+      staticNetwork: ethers.Network.from(1337),
+      pollingInterval: 50,
+    });
     deployerSigner = new Wallet("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80", provider);
     publisherSigner = new Wallet("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d", provider);
     chainId = 1337;
@@ -125,6 +148,7 @@ export async function runAllBenchmarks() {
     logManager.setLog("C2A", c2a);
     logManager.setLog("C2B", c2b);
     logManager.setLog("C2C", c2c);
+    await logManager.resetAll();
     console.log(`[Log Services] Pinned C1: ${logManager.getPinnedC1().operatorAddress}`);
     console.log(`[Log Services] Pinned C2: ${logManager.getPinnedC2().map((p) => `${p.logId}=${p.operatorAddress}`).join(", ")}`);
   } else {
@@ -133,22 +157,28 @@ export async function runAllBenchmarks() {
   }
 
   // 5. Publisher & Verifier setup
+  // C1 & C2 use T = 1000ms (matching Paper Table I and validate-artifacts);
+  // Architecture D uses T = 5000ms on Besu (1s block + 4s round change) or 1000ms on instant Hardhat.
   const registryAdapter = new RegistryRetrievalAdapter(registryContract as any, provider, 1);
-  const publisherConfig = besuOnline
-    ? { deadlineMs: 6000, lateObservationWindowMs: 12000, pollIntervalMs: 50, maxAttempts: 3, initialBackoffMs: 20, backoffMultiplier: 2 }
-    : { deadlineMs: 1000, lateObservationWindowMs: 3000, pollIntervalMs: 5, maxAttempts: 3, initialBackoffMs: 10, backoffMultiplier: 2 };
-  const publisher = new IndependentPublisher(logManager, publisherConfig);
-  publisher.setRegistry(registryContract.connect(publisherSigner) as any, registryAdapter, provider);
+  const c12Config = {
+    deadlineMs: 1000,
+    lateObservationWindowMs: 3000,
+    pollIntervalMs: 5,
+    maxAttempts: 3,
+    initialBackoffMs: 10,
+    backoffMultiplier: 2,
+  };
+  const dConfig = besuOnline
+    ? { deadlineMs: 5000, lateObservationWindowMs: 12000, pollIntervalMs: 50, maxAttempts: 3, initialBackoffMs: 20, backoffMultiplier: 2 }
+    : c12Config;
+
+  const publisherC12 = new IndependentPublisher(logManager, c12Config);
+  const publisherD = new IndependentPublisher(logManager, dConfig);
+  publisherD.setRegistry(registryContract.connect(publisherSigner) as any, registryAdapter, provider);
 
   const verifier = new CommonVerifier(logManager);
-  publisher.setValidator(verifier);
-
-  const policy = buildVerifierPolicy({
-    logManager,
-    issuer: null,
-    d: { chainId, contractAddress, confirmationDepth: 1 },
-  });
-  verifier.setPolicy(policy);
+  publisherC12.setValidator(verifier);
+  publisherD.setValidator(verifier);
 
   // 6. Data storage arrays
   const publicationTrials: PublicationTrialRow[] = [];
@@ -163,33 +193,42 @@ export async function runAllBenchmarks() {
   const regTx = await (registryContract.connect(deployerSigner) as any).registerIssuer(issuerId, issuerWallet.address);
   await regTx.wait(1);
 
-  verifier.setPolicy(
-    buildVerifierPolicy({
-      logManager,
-      issuer: { issuerId, address: issuerWallet.address, keyVersion: 1 },
-      d: { chainId, contractAddress, confirmationDepth: 1 },
-    })
-  );
+  const basePolicy = buildVerifierPolicy({
+    logManager,
+    issuer: { issuerId, address: issuerWallet.address, keyVersion: 1 },
+    d: { chainId, contractAddress, confirmationDepth: 1 },
+  });
+  verifier.setPolicy(basePolicy);
 
-  // Warmup run
-  console.log(`[Warmup] Executing Prime Warmup (Prime JIT & serializers)...`);
+  // Global monotonic batch counter so C1/C2/D share identical manifests per (workload, rep)
+  // while never colliding on-chain across runs/workloads.
+  let globalBatchSeq = 1;
+
+  // Warmup run (3 batches across C1, C2, D)
+  console.log(`[Warmup] Executing Prime Warmup (Prime EVM JIT & serializers)...`);
   for (let w = 0; w < 3; w++) {
     const warmupCerts = generateWorkloadCertificates(10, issuerId);
     const leaves = warmupCerts.map((c) => hashCertificateLeaf(c));
     const tree = new MerkleTree(leaves);
     const manifest = createBatchManifest({
       issuerId,
-      institutionBatchNumber: 9990 + w,
+      institutionBatchNumber: globalBatchSeq++,
       issuerAddress: issuerWallet.address,
       issuerKeyVersion: 1,
       merkleRoot: tree.getRoot(),
       credentialCount: 10,
     });
     const signed = await signBatchManifest(manifest, issuerWallet);
-    await publisher.publishToC1(signed).catch(() => {});
-    await publisher.publishToC2(signed).catch(() => {});
-    await publisher.publishToD(signed).catch(() => {});
+    await (await publisherC12.publishToC1(signed)).settle();
+    await (await publisherC12.publishToC2(signed)).settle();
+    await (await publisherD.publishToD(signed)).settle();
   }
+  await logManager.resetAll();
+
+  const REPETITIONS = 10;
+  const architectures: Array<"C1" | "C2" | "D"> = ["C1", "C2", "D"];
+  const fixed50kCertificates = generateWorkloadCertificates(50000, issuerId);
+  const fixed50kDatasetHash = ethers.keccak256(ethers.toUtf8Bytes(JSON.stringify(fixed50kCertificates)));
 
   const phase3Only = process.argv.includes("--phase3-only");
 
@@ -199,70 +238,179 @@ export async function runAllBenchmarks() {
     console.log(`PHASE 1: Normal-Operation Workload Matrix (W1 to W6 across 10 Repetitions)`);
     console.log(`================================================================================`);
 
-  const REPETITIONS = 10;
-  const architectures: Array<"C1" | "C2" | "D"> = ["C1", "C2", "D"];
+    for (const wl of WORKLOAD_MATRIX) {
+      console.log(`\n--> Running Workload ${wl.id} (N=${wl.N}, K=${wl.K}, B=${wl.B})...`);
 
-  for (const wl of WORKLOAD_MATRIX) {
-    console.log(`\n--> Running Workload ${wl.id} (N=${wl.N}, K=${wl.K}, B=${wl.B})...`);
+      // Reuse shared 50k dataset for fixed-N comparisons (W3, W5, W6)
+      const certs = wl.N === 50000 ? fixed50kCertificates : generateWorkloadCertificates(wl.N, issuerId);
+      const batchRoots: Array<{ merkleRoot: string; count: number; firstCert: any; firstProof: any }> = [];
+      let allProofsBytes = 0;
+      let allCertsBytes = 0;
 
-    // Generate certificates and batches
-    const certs = generateWorkloadCertificates(wl.N, issuerId);
-    const batches: Array<{ signedManifest: SignedBatchManifest; firstCert: any; firstProof: any }> = [];
+      for (let b = 0; b < wl.B; b++) {
+        const batchCerts = certs.slice(b * wl.K, (b + 1) * wl.K);
+        const batchLeaves = batchCerts.map((c) => hashCertificateLeaf(c));
+        const tree = new MerkleTree(batchLeaves);
+        const firstProof = tree.getProof(0);
+        batchRoots.push({
+          merkleRoot: tree.getRoot(),
+          count: batchCerts.length,
+          firstCert: batchCerts[0],
+          firstProof,
+        });
+        if (b === 0) {
+          allCertsBytes = Buffer.byteLength(JSON.stringify(batchCerts), "utf8") * wl.B;
+          allProofsBytes = Buffer.byteLength(JSON.stringify(firstProof), "utf8") * wl.B;
+        }
+      }
 
-    for (let b = 0; b < wl.B; b++) {
-      const batchCerts = certs.slice(b * wl.K, (b + 1) * wl.K);
-      const batchLeaves = batchCerts.map((c) => hashCertificateLeaf(c));
-      const tree = new MerkleTree(batchLeaves);
-
-      const manifest = createBatchManifest({
-        issuerId,
-        institutionBatchNumber: b + 1,
-        issuerAddress: issuerWallet.address,
-        issuerKeyVersion: 1,
-        merkleRoot: tree.getRoot(),
-        credentialCount: batchCerts.length,
+      resourceMeasurements.push({
+        runId: `RUN-PRE-${wl.id}`,
+        architecture: "COMMON",
+        component: "PREPROCESSOR",
+        metricName: "OFF_CHAIN_PACKAGE_BYTES",
+        value: allCertsBytes + allProofsBytes,
+        unit: "BYTES",
+        measurementBoundary: "PER_WORKLOAD_PAYLOAD",
       });
-      const signedManifest = await signBatchManifest(manifest, issuerWallet);
-      batches.push({
-        signedManifest,
-        firstCert: batchCerts[0],
-        firstProof: tree.getProof(0),
-      });
-    }
 
-    for (let rep = 1; rep <= REPETITIONS; rep++) {
-      // Latin-square rotation
-      const order = architectures.slice((rep - 1) % 3).concat(architectures.slice(0, (rep - 1) % 3));
+      for (let rep = 1; rep <= REPETITIONS; rep++) {
+        // Generate ONE signed manifest sequence per (workload, rep) shared identically across C1, C2, D
+        const batches: Array<{ signedManifest: SignedBatchManifest; firstCert: any; firstProof: any }> = [];
+        for (let b = 0; b < wl.B; b++) {
+          const br = batchRoots[b];
+          const manifest = createBatchManifest({
+            issuerId,
+            institutionBatchNumber: globalBatchSeq++,
+            issuerAddress: issuerWallet.address,
+            issuerKeyVersion: 1,
+            merkleRoot: br.merkleRoot,
+            credentialCount: br.count,
+          });
+          const signedManifest = await signBatchManifest(manifest, issuerWallet);
+          batches.push({ signedManifest, firstCert: br.firstCert, firstProof: br.firstProof });
+        }
 
-      for (const arch of order) {
-        const runId = `RUN-NORM-${wl.id}-${arch}-REP${rep}`;
-        let totalGasForRun = 0n;
-        let totalCalldataForRun = 0;
-        let totalEventBytesForRun = 0;
+        // Latin-square rotation
+        const order = architectures.slice((rep - 1) % 3).concat(architectures.slice(0, (rep - 1) % 3));
 
-        if (arch === "D" && besuOnline && batches.length > 5) {
-          // Concurrent batch submissions with explicit nonces for high throughput on Besu
-          const CHUNK_SIZE = 8;
-          let currentNonce = await provider.getTransactionCount(publisherSigner.address, "pending");
+        for (const arch of order) {
+          const runId = `RUN-NORM-${wl.id}-${arch}-REP${rep}`;
+          await logManager.resetAll();
+          await logManager.clearAllFailures();
 
-          for (let b = 0; b < batches.length; b += CHUNK_SIZE) {
-            const chunk = batches.slice(b, b + CHUNK_SIZE);
-            const chunkPromises = chunk.map((item, idx) => {
-              const nonce = currentNonce + idx;
-              return publisher.publishToD(item.signedManifest, { nonce }).then((pubRes) => ({ item, pubRes }));
-            });
-            currentNonce += chunk.length;
+          let totalGasForRun = 0n;
+          let totalCalldataForRun = 0;
+          let totalEventBytesForRun = 0;
 
-            const results = await Promise.all(chunkPromises);
+          if (arch === "D" && besuOnline && batches.length > 5) {
+            // Concurrent batch submissions with explicit pending nonces (CHUNK_SIZE = 8)
+            const CHUNK_SIZE = 8;
+            for (let b = 0; b < batches.length; b += CHUNK_SIZE) {
+              const chunk = batches.slice(b, b + CHUNK_SIZE);
+              const baseNonce = await provider.getTransactionCount(publisherSigner.address, "pending");
+              const chunkPromises = chunk.map((item, idx) =>
+                publisherD
+                  .publishToD(item.signedManifest, {
+                    nonce: baseNonce + idx,
+                    gasLimit: 420000n,
+                    maxFeePerGas: 1000000000n,
+                    maxPriorityFeePerGas: 1000000000n,
+                  })
+                  .then((pubRes) => ({ item, pubRes }))
+              );
+              const results = await Promise.all(chunkPromises);
+              await Promise.all(results.map((r) => r.pubRes.settle()));
 
-            for (const { item, pubRes } of results) {
-              if (pubRes.d?.gasUsed) {
-                totalGasForRun += pubRes.d.gasUsed;
-                totalCalldataForRun += pubRes.d.calldataBytes || 388;
-                totalEventBytesForRun += pubRes.d.eventBytes || 224;
+              for (const { item, pubRes } of results) {
+                if (pubRes.d?.gasUsed) {
+                  totalGasForRun += pubRes.d.gasUsed;
+                  totalCalldataForRun += pubRes.d.calldataBytes || 388;
+                  totalEventBytesForRun += pubRes.d.eventBytes || 224;
+                }
+
+                const boundaryStr = pubRes.d?.blockNumber ? `BLOCK_${pubRes.d.blockNumber}` : "BLOCK_PENDING";
+                publicationTrials.push({
+                  runId,
+                  architecture: arch,
+                  scenario: "NORMAL_OPERATION",
+                  N: wl.N,
+                  K: wl.K,
+                  B: wl.B,
+                  batchId: item.signedManifest.manifest.logicalBatchId,
+                  submissionTime: Number(pubRes.submissionMs.toFixed(2)),
+                  firstAcceptanceTime: pubRes.firstAcceptanceMs ? Number(pubRes.firstAcceptanceMs.toFixed(2)) : null,
+                  quorumAcceptanceTime: pubRes.quorumAcceptanceMs ? Number(pubRes.quorumAcceptanceMs.toFixed(2)) : null,
+                  evidenceCompletionTime: pubRes.evidenceCompletionMs ? Number(pubRes.evidenceCompletionMs.toFixed(2)) : null,
+                  outcome: pubRes.outcome,
+                  attemptCount: pubRes.attemptsAtResult || pubRes.attempts.length || 1,
+                  supportingLogIds: (pubRes.supportingLogIds || []).join(";"),
+                  evidenceBoundary: boundaryStr,
+                });
+
+                publicationTraces.push({
+                  runId,
+                  architecture: "D",
+                  scenario: "NORMAL_OPERATION",
+                  batchId: item.signedManifest.manifest.logicalBatchId,
+                  submissionMs: pubRes.submissionMs,
+                  firstAcceptanceMs: pubRes.firstAcceptanceMs,
+                  quorumAcceptanceMs: pubRes.quorumAcceptanceMs,
+                  evidenceCompletionMs: pubRes.evidenceCompletionMs,
+                  outcome: pubRes.outcome,
+                  attemptsCount: pubRes.attemptsAtResult,
+                  provenance: {
+                    txHash: pubRes.d?.txHash,
+                    blockNumber: pubRes.d?.blockNumber,
+                    gasUsed: pubRes.d?.gasUsed?.toString(),
+                    calldataBytes: pubRes.d?.calldataBytes,
+                    eventBytes: pubRes.d?.eventBytes,
+                  },
+                  lateObservations: pubRes.late,
+                });
               }
 
-              const boundaryStr = pubRes.d?.blockNumber ? `BLOCK_${pubRes.d.blockNumber}` : "BLOCK_PENDING";
+              const lastItem = results[results.length - 1];
+              const blockInfo = lastItem.pubRes.d?.blockNumber ? ` in block #${lastItem.pubRes.d.blockNumber}` : "";
+              if ((b + CHUNK_SIZE) % 40 === 0 || b + CHUNK_SIZE >= batches.length) {
+                console.log(`  [${wl.id}][D][Rep ${rep}/${REPETITIONS}] Batch ${Math.min(b + CHUNK_SIZE, batches.length)}/${batches.length} (${lastItem.pubRes.outcome}${blockInfo})`);
+              }
+            }
+          } else {
+            for (let b = 0; b < batches.length; b++) {
+              const item = batches[b];
+              let pubRes: any;
+              if (arch === "C1") {
+                pubRes = await publisherC12.publishToC1(item.signedManifest);
+                await pubRes.settle();
+              } else if (arch === "C2") {
+                pubRes = await publisherC12.publishToC2(item.signedManifest);
+                await pubRes.settle();
+              } else {
+                const overrides = besuOnline
+                  ? {
+                      gasLimit: 420000n,
+                      maxFeePerGas: 1000000000n,
+                      maxPriorityFeePerGas: 1000000000n,
+                    }
+                  : undefined;
+                pubRes = await publisherD.publishToD(item.signedManifest, overrides);
+                await pubRes.settle();
+                if (pubRes.d?.gasUsed) {
+                  totalGasForRun += pubRes.d.gasUsed;
+                  totalCalldataForRun += pubRes.d.calldataBytes || 388;
+                  totalEventBytesForRun += pubRes.d.eventBytes || 224;
+                }
+              }
+
+              const boundaryStr =
+                arch === "D"
+                  ? pubRes.d?.blockNumber
+                    ? `BLOCK_${pubRes.d.blockNumber}`
+                    : "BLOCK_PENDING"
+                  : arch === "C1"
+                  ? `TREE_SIZE_${(pubRes.evidence as C1Evidence)?.checkpoint?.treeSize ?? 0}`
+                  : `QUORUM_${(pubRes.evidence as C2Evidence)?.supportingProofs?.length ?? 0}_OF_3`;
 
               publicationTrials.push({
                 runId,
@@ -282,304 +430,445 @@ export async function runAllBenchmarks() {
                 evidenceBoundary: boundaryStr,
               });
 
-              if (pubRes.d) {
+              if (arch === "D") {
                 publicationTraces.push({
                   runId,
-                  batchId: item.signedManifest.manifest.logicalBatchId,
                   architecture: "D",
-                  txHash: pubRes.d.txHash,
-                  blockNumber: pubRes.d.blockNumber,
-                  gasUsed: pubRes.d.gasUsed?.toString(),
-                  calldataBytes: pubRes.d.calldataBytes,
-                  eventBytes: pubRes.d.eventBytes,
+                  scenario: "NORMAL_OPERATION",
+                  batchId: item.signedManifest.manifest.logicalBatchId,
+                  submissionMs: pubRes.submissionMs,
+                  firstAcceptanceMs: pubRes.firstAcceptanceMs,
+                  quorumAcceptanceMs: pubRes.quorumAcceptanceMs,
+                  evidenceCompletionMs: pubRes.evidenceCompletionMs,
+                  outcome: pubRes.outcome,
+                  attemptsCount: pubRes.attemptsAtResult,
+                  provenance: {
+                    txHash: pubRes.d?.txHash,
+                    blockNumber: pubRes.d?.blockNumber,
+                    gasUsed: pubRes.d?.gasUsed?.toString(),
+                    calldataBytes: pubRes.d?.calldataBytes,
+                    eventBytes: pubRes.d?.eventBytes,
+                  },
+                  lateObservations: pubRes.late,
                 });
               }
             }
-
-            const lastItem = results[results.length - 1];
-            const blockInfo = lastItem.pubRes.d?.blockNumber ? ` in block #${lastItem.pubRes.d.blockNumber}` : "";
-            console.log(`  [${wl.id}][D][Rep ${rep}/${REPETITIONS}] Batch ${Math.min(b + CHUNK_SIZE, batches.length)}/${batches.length} confirmed${blockInfo}`);
           }
-        } else {
-          for (let b = 0; b < batches.length; b++) {
-            const item = batches[b];
-            let pubRes: any;
 
-            if (arch === "C1") {
-              pubRes = await publisher.publishToC1(item.signedManifest);
-            } else if (arch === "C2") {
-              pubRes = await publisher.publishToC2(item.signedManifest);
-            } else {
-              pubRes = await publisher.publishToD(item.signedManifest);
-              if (pubRes.d?.gasUsed) {
-                totalGasForRun += pubRes.d.gasUsed;
-                totalCalldataForRun += pubRes.d.calldataBytes || 388;
-                totalEventBytesForRun += pubRes.d.eventBytes || 224;
-              }
-            }
+          // Sample verification queries (BOTH FRESH_NETWORK and CACHED) for batch 0
+          const refItem = batches[0];
+          const retriever = new EvidenceRetriever(logManager, registryAdapter);
+          const { evidence, retrievalMs } = await retriever.fetch(arch, refItem.signedManifest);
+          const vStart = performance.now();
+          const vReport = verifier.verifyCertificate({
+            certificate: refItem.firstCert,
+            merkleProof: refItem.firstProof,
+            signedManifest: refItem.signedManifest,
+            evidence,
+            architecture: arch,
+          });
+          const vLocalMs = performance.now() - vStart;
 
-            const boundaryStr = arch === "D" 
-              ? (pubRes.d?.blockNumber ? `BLOCK_${pubRes.d.blockNumber}` : "BLOCK_PENDING")
-              : (arch === "C1" ? "TREE_CHECKPOINT" : "QUORUM_2_OF_3");
+          verificationQueries.push({
+            runId,
+            queryId: `Q-FRESH-${runId}-B0`,
+            batchId: refItem.signedManifest.manifest.logicalBatchId,
+            cacheMode: "FRESH_NETWORK",
+            retrievalLatencyMs: Number(retrievalMs.toFixed(3)),
+            localVerificationLatencyMs: Number(vLocalMs.toFixed(3)),
+            totalLatencyMs: Number((retrievalMs + vLocalMs).toFixed(3)),
+            evidenceAvailable: evidence !== null,
+            evidenceFresh: vReport.evidenceFresh,
+            authenticationResult: vReport.authStatus,
+            publicationResult: vReport.publicationStatus,
+            statusResult: vReport.revocationStatus,
+            evidenceBoundary: String(vReport.details.checkpointOrBlock ?? "UNAVAILABLE"),
+          });
 
-            publicationTrials.push({
+          const cStart = performance.now();
+          const vCached = verifier.verifyCertificate({
+            certificate: refItem.firstCert,
+            merkleProof: refItem.firstProof,
+            signedManifest: refItem.signedManifest,
+            evidence,
+            architecture: arch,
+          });
+          const cLocalMs = performance.now() - cStart;
+
+          verificationQueries.push({
+            runId,
+            queryId: `Q-CACHED-${runId}-B0`,
+            batchId: refItem.signedManifest.manifest.logicalBatchId,
+            cacheMode: "CACHED",
+            retrievalLatencyMs: 0,
+            localVerificationLatencyMs: Number(cLocalMs.toFixed(3)),
+            totalLatencyMs: Number(cLocalMs.toFixed(3)),
+            evidenceAvailable: evidence !== null,
+            evidenceFresh: vCached.evidenceFresh,
+            authenticationResult: vCached.authStatus,
+            publicationResult: vCached.publicationStatus,
+            statusResult: vCached.revocationStatus,
+            evidenceBoundary: String(vCached.details.checkpointOrBlock ?? "UNAVAILABLE"),
+          });
+
+          // Storage & Resource Metrics per architecture
+          if (arch === "C1") {
+            const acc = await logManager.logC1.getStorageAccounting();
+            resourceMeasurements.push({
               runId,
-              architecture: arch,
-              scenario: "NORMAL_OPERATION",
-              N: wl.N,
-              K: wl.K,
-              B: wl.B,
-              batchId: item.signedManifest.manifest.logicalBatchId,
-              submissionTime: Number(pubRes.submissionMs.toFixed(2)),
-              firstAcceptanceTime: pubRes.firstAcceptanceMs ? Number(pubRes.firstAcceptanceMs.toFixed(2)) : null,
-              quorumAcceptanceTime: pubRes.quorumAcceptanceMs ? Number(pubRes.quorumAcceptanceMs.toFixed(2)) : null,
-              evidenceCompletionTime: pubRes.evidenceCompletionMs ? Number(pubRes.evidenceCompletionMs.toFixed(2)) : null,
-              outcome: pubRes.outcome,
-              attemptCount: pubRes.attemptsAtResult || pubRes.attempts.length || 1,
-              supportingLogIds: (pubRes.supportingLogIds || []).join(";"),
-              evidenceBoundary: boundaryStr,
+              architecture: "C1",
+              component: "LOG_C1_PRIMARY",
+              metricName: "LOG_SERIALIZED_BYTES",
+              value: acc.totalSerializedBytes,
+              unit: "BYTES",
+              measurementBoundary: "MEASURED_SERIALIZED_STATE",
             });
+          } else if (arch === "C2") {
+            const [accA, accB, accC] = await Promise.all([
+              logManager.logC2A.getStorageAccounting(),
+              logManager.logC2B.getStorageAccounting(),
+              logManager.logC2C.getStorageAccounting(),
+            ]);
+            const agg = accA.totalSerializedBytes + accB.totalSerializedBytes + accC.totalSerializedBytes;
+            resourceMeasurements.push({ runId, architecture: "C2", component: "LOG_C2_ALPHA", metricName: "LOG_SERIALIZED_BYTES", value: accA.totalSerializedBytes, unit: "BYTES", measurementBoundary: "MEASURED_SERIALIZED_STATE" });
+            resourceMeasurements.push({ runId, architecture: "C2", component: "LOG_C2_BETA", metricName: "LOG_SERIALIZED_BYTES", value: accB.totalSerializedBytes, unit: "BYTES", measurementBoundary: "MEASURED_SERIALIZED_STATE" });
+            resourceMeasurements.push({ runId, architecture: "C2", component: "LOG_C2_GAMMA", metricName: "LOG_SERIALIZED_BYTES", value: accC.totalSerializedBytes, unit: "BYTES", measurementBoundary: "MEASURED_SERIALIZED_STATE" });
+            resourceMeasurements.push({ runId, architecture: "C2", component: "LOG_C2_AGGREGATE", metricName: "LOG_SERIALIZED_BYTES", value: agg, unit: "BYTES", measurementBoundary: "MEASURED_SERIALIZED_STATE" });
+          } else {
+            resourceMeasurements.push({ runId, architecture: "D", component: "SMART_CONTRACT", metricName: "TOTAL_GAS_USED", value: Number(totalGasForRun), unit: "GAS", measurementBoundary: "FINALIZED_BLOCK_RECEIPT" });
+            resourceMeasurements.push({ runId, architecture: "D", component: "SMART_CONTRACT", metricName: "CALLDATA_BYTES", value: totalCalldataForRun, unit: "BYTES", measurementBoundary: "MEASURED_TRANSACTION_PAYLOAD" });
+            resourceMeasurements.push({ runId, architecture: "D", component: "SMART_CONTRACT", metricName: "EVENT_BYTES", value: totalEventBytesForRun, unit: "BYTES", measurementBoundary: "MEASURED_LOG_EMISSION" });
+            resourceMeasurements.push({ runId, architecture: "D", component: "SMART_CONTRACT", metricName: "RECORD_LAYOUT_ESTIMATE_BYTES", value: 160 * wl.B, unit: "BYTES", measurementBoundary: "ANALYTICAL_ESTIMATE" });
+          }
 
-            if (pubRes.d) {
-              publicationTraces.push({
+          // Sample container cgroups on rep 1, 5, 10 (or every run; fast enough once per run if cached or every 5th? Let's sample rep 1 & 10 for speed or every run—docker stats takes ~1.2s, 180 * 1.2s = 3.5m. Sampling rep 1, 5, 10 = 54 calls = 1m, or all runs!). Let's sample on rep === 1 || rep === 5 || rep === 10 to keep wall time tight while measuring all workloads & architectures!
+          if (rep === 1 || rep === 5 || rep === 10) {
+            const cgroups = await sampleContainerCgroups(["besu-node", "log-c1", "log-c2"]);
+            for (const [cName, stats] of Object.entries(cgroups)) {
+              resourceMeasurements.push({ runId, architecture: arch, component: cName, metricName: "CGROUP_CPU_PERCENT", value: stats.cpuPercentage, unit: "PERCENT", measurementBoundary: "CONTAINER_CGROUP" });
+              resourceMeasurements.push({ runId, architecture: arch, component: cName, metricName: "CGROUP_MEMORY_BYTES", value: stats.memoryUsageBytes, unit: "BYTES", measurementBoundary: "CONTAINER_CGROUP" });
+              resourceMeasurements.push({ runId, architecture: arch, component: cName, metricName: "CGROUP_NET_INPUT_BYTES", value: stats.netInputBytes, unit: "BYTES", measurementBoundary: "CONTAINER_CGROUP" });
+            }
+          }
+        }
+      }
+    }
+
+    // 8. Execute Phase 2: Spec Failure Interventions on W4 (6 interventions x 10 reps x 10 batches = 600 trials + 60 retrieval queries)
+    console.log(`\n================================================================================`);
+    console.log(`PHASE 2: Failure Interventions on W4 (600 Trials + 60 Retrieval Queries)`);
+    console.log(`================================================================================`);
+
+    const w4 = WORKLOAD_MATRIX.find((w) => w.id === "W4")!;
+    const w4Certs = generateWorkloadCertificates(w4.N, issuerId);
+    const w4Roots: Array<{ merkleRoot: string; count: number; firstCert: any; firstProof: any }> = [];
+    for (let b = 0; b < w4.B; b++) {
+      const bCerts = w4Certs.slice(b * w4.K, (b + 1) * w4.K);
+      const tree = new MerkleTree(bCerts.map((c) => hashCertificateLeaf(c)));
+      w4Roots.push({ merkleRoot: tree.getRoot(), count: bCerts.length, firstCert: bCerts[0], firstProof: tree.getProof(0) });
+    }
+
+    // Proxy for live D_ENDPOINT_UNAVAILABLE / retrieval delay
+    const rpcProxy = besuOnline ? new BesuRpcProxy(8547, "127.0.0.1", 8545) : null;
+    if (rpcProxy) await rpcProxy.start();
+
+    try {
+      for (const intervention of FAILURE_INTERVENTIONS) {
+        console.log(`--> Executing Intervention: ${intervention.id} (${intervention.desc})...`);
+
+        for (let rep = 1; rep <= REPETITIONS; rep++) {
+          const runId = `RUN-FAIL-${intervention.id}-REP${rep}`;
+          const arch = intervention.arch as "C1" | "C2" | "D";
+          await logManager.resetAll();
+          await logManager.clearAllFailures();
+
+          // Unique batches for this failure rep
+          const w4Batches: Array<{ signedManifest: SignedBatchManifest; firstCert: any; firstProof: any }> = [];
+          for (let b = 0; b < w4.B; b++) {
+            const br = w4Roots[b];
+            const manifest = createBatchManifest({
+              issuerId,
+              institutionBatchNumber: globalBatchSeq++,
+              issuerAddress: issuerWallet.address,
+              issuerKeyVersion: 1,
+              merkleRoot: br.merkleRoot,
+              credentialCount: br.count,
+            });
+            w4Batches.push({
+              signedManifest: await signBatchManifest(manifest, issuerWallet),
+              firstCert: br.firstCert,
+              firstProof: br.firstProof,
+            });
+          }
+
+          let activePublisher = arch === "D" ? publisherD : publisherC12;
+
+          if (intervention.id === "C1_SOLE_LOG_UNAVAILABLE") {
+            await logManager.logC1.setFailureOptions({ unavailable: true });
+          } else if (intervention.id === "C1_SOLE_LOG_OMISSION") {
+            await logManager.logC1.setFailureOptions({ acknowledgeButOmit: true });
+          } else if (intervention.id === "C2_ONE_LOG_UNAVAILABLE") {
+            await logManager.logC2A.setFailureOptions({ unavailable: true });
+          } else if (intervention.id === "C2_ONE_LOG_OMISSION") {
+            await logManager.logC2A.setFailureOptions({ acknowledgeButOmit: true });
+          } else if (intervention.id === "D_ENDPOINT_UNAVAILABLE") {
+            if (rpcProxy) {
+              rpcProxy.setFault({ refuseConnections: true, dropConnections: false, dropSendRawTx: false, latencyMs: 0 });
+              const proxyProvider = new ethers.JsonRpcProvider("http://127.0.0.1:8547", undefined, {
+                staticNetwork: ethers.Network.from(1337),
+                pollingInterval: 50,
+              });
+              const proxyPubSigner = new Wallet("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d", proxyProvider);
+              const proxyContract = new ethers.Contract(contractAddress, registryContract.interface, proxyPubSigner);
+              const proxyAdapter = new RegistryRetrievalAdapter(proxyContract, proxyProvider, 1);
+              activePublisher = new IndependentPublisher(logManager, dConfig);
+              activePublisher.setRegistry(proxyContract, proxyAdapter, proxyProvider);
+              activePublisher.setValidator(verifier);
+            } else {
+              const faultRunner = createFaultInjectingRunner(publisherSigner, { submitUnavailable: true });
+              activePublisher = new IndependentPublisher(logManager, dConfig);
+              activePublisher.setRegistry(registryContract.connect(faultRunner as any) as any, registryAdapter, provider);
+              activePublisher.setValidator(verifier);
+            }
+          }
+          let delayTimer: any = null;
+          if (intervention.id === "D_PROCESSING_DELAYED") {
+            if (besuOnline) {
+              // Real QBFT proposer pause (7s) on a non-gateway validator while publisher deadline is T=5s
+              const target = await resolveNextNonGatewayProposer(besuRpcUrl);
+              execSync(`docker pause ${target.containerName}`, { stdio: "ignore" });
+              delayTimer = setTimeout(() => {
+                try {
+                  execSync(`docker unpause ${target.containerName}`, { stdio: "ignore" });
+                } catch {}
+              }, 7000);
+            } else {
+              await (hre as any).network.provider.send("evm_setAutomine", [false]);
+              activePublisher = new IndependentPublisher(logManager, {
+                deadlineMs: 1000,
+                lateObservationWindowMs: 3000,
+                pollIntervalMs: 5,
+                maxAttempts: 3,
+                initialBackoffMs: 10,
+                backoffMultiplier: 2,
+              });
+              activePublisher.setRegistry(registryContract.connect(publisherSigner) as any, registryAdapter, provider);
+              activePublisher.setValidator(verifier);
+              activePublisher.hooks.afterSubmit = () => {
+                setTimeout(async () => {
+                  try { await (hre as any).network.provider.send("evm_mine", []); } catch {}
+                }, 1200);
+              };
+            }
+          }
+
+          if (intervention.id === "D_PROCESSING_DELAYED" && besuOnline) {
+            const baseNonce = await provider.getTransactionCount(publisherSigner.address, "pending");
+            const staggered = await Promise.all(
+              w4Batches.map(async (item, b) => {
+                if (b > 0) await sleep(b * 650);
+                const pubRes = await activePublisher.publishToD(item.signedManifest, {
+                  nonce: baseNonce + b,
+                  gasLimit: 420000n,
+                  maxFeePerGas: 1000000000n,
+                  maxPriorityFeePerGas: 1000000000n,
+                });
+                return { item, pubRes };
+              })
+            );
+            await Promise.all(staggered.map((s) => s.pubRes.settle()));
+            for (const { item, pubRes } of staggered) {
+              const failBoundaryStr = pubRes.d?.blockNumber ? `BLOCK_${pubRes.d.blockNumber}` : "BLOCK_UNCONFIRMED";
+              publicationTrials.push({
                 runId,
+                architecture: arch,
+                scenario: intervention.id,
+                N: w4.N,
+                K: w4.K,
+                B: w4.B,
                 batchId: item.signedManifest.manifest.logicalBatchId,
-                architecture: "D",
-                txHash: pubRes.d.txHash,
-                blockNumber: pubRes.d.blockNumber,
-                gasUsed: pubRes.d.gasUsed?.toString(),
-                calldataBytes: pubRes.d.calldataBytes,
-                eventBytes: pubRes.d.eventBytes,
+                submissionTime: Number(pubRes.submissionMs.toFixed(2)),
+                firstAcceptanceTime: pubRes.firstAcceptanceMs ? Number(pubRes.firstAcceptanceMs.toFixed(2)) : null,
+                quorumAcceptanceTime: pubRes.quorumAcceptanceMs ? Number(pubRes.quorumAcceptanceMs.toFixed(2)) : null,
+                evidenceCompletionTime: pubRes.evidenceCompletionMs ? Number(pubRes.evidenceCompletionMs.toFixed(2)) : null,
+                outcome: pubRes.outcome,
+                attemptCount: pubRes.attemptsAtResult || pubRes.attempts.length || 1,
+                supportingLogIds: (pubRes.supportingLogIds || []).join(";"),
+                evidenceBoundary: failBoundaryStr,
               });
             }
+          } else {
+            for (let b = 0; b < w4Batches.length; b++) {
+              const item = w4Batches[b];
+              let pubRes: any;
+              if (arch === "C1") {
+                pubRes = await activePublisher.publishToC1(item.signedManifest);
+              } else if (arch === "C2") {
+                pubRes = await activePublisher.publishToC2(item.signedManifest);
+              } else {
+                pubRes = await activePublisher.publishToD(item.signedManifest);
+              }
+              await pubRes.settle();
 
-            if (arch === "D" && (b + 1) % 50 === 0) {
-              const blockInfo = pubRes.d?.blockNumber ? ` in block #${pubRes.d.blockNumber}` : "";
-              console.log(`  [${wl.id}][D][Rep ${rep}/${REPETITIONS}] Batch ${b + 1}/${batches.length} confirmed${blockInfo}`);
+              const failBoundaryStr =
+                arch === "D"
+                  ? pubRes.d?.blockNumber
+                    ? `BLOCK_${pubRes.d.blockNumber}`
+                    : "BLOCK_UNCONFIRMED"
+                  : arch === "C1"
+                  ? `TREE_SIZE_${(pubRes.evidence as C1Evidence)?.checkpoint?.treeSize ?? 0}`
+                  : `QUORUM_${(pubRes.evidence as C2Evidence)?.supportingProofs?.length ?? 0}_OF_3`;
+
+              publicationTrials.push({
+                runId,
+                architecture: arch,
+                scenario: intervention.id,
+                N: w4.N,
+                K: w4.K,
+                B: w4.B,
+                batchId: item.signedManifest.manifest.logicalBatchId,
+                submissionTime: Number(pubRes.submissionMs.toFixed(2)),
+                firstAcceptanceTime: pubRes.firstAcceptanceMs ? Number(pubRes.firstAcceptanceMs.toFixed(2)) : null,
+                quorumAcceptanceTime: pubRes.quorumAcceptanceMs ? Number(pubRes.quorumAcceptanceMs.toFixed(2)) : null,
+                evidenceCompletionTime: pubRes.evidenceCompletionMs ? Number(pubRes.evidenceCompletionMs.toFixed(2)) : null,
+                outcome: pubRes.outcome,
+                attemptCount: pubRes.attemptsAtResult || pubRes.attempts.length || 1,
+                supportingLogIds: (pubRes.supportingLogIds || []).join(";"),
+                evidenceBoundary: failBoundaryStr,
+              });
             }
           }
-        }
+          if (delayTimer) clearTimeout(delayTimer);
 
-        // Sample verification query for batch 0
-        const refItem = batches[0];
-        const retriever = new EvidenceRetriever(logManager, registryAdapter);
-        const { evidence, retrievalMs } = await retriever.fetch(arch, refItem.signedManifest);
-        const vStart = performance.now();
-        const vReport = verifier.verifyCertificate({
-          certificate: refItem.firstCert,
-          merkleProof: refItem.firstProof,
-          signedManifest: refItem.signedManifest,
-          evidence,
-        });
-        const vEnd = performance.now();
+          if (intervention.id === "D_PROCESSING_DELAYED") {
+            if (besuOnline) {
+              for (const n of ["besu-node-2", "besu-node-3", "besu-node-4"]) {
+                try { execSync(`docker unpause ${n}`, { stdio: "ignore" }); } catch {}
+              }
+              for (let w = 0; w < 30; w++) {
+                const l = await provider.getTransactionCount(publisherSigner.address, "latest");
+                const p = await provider.getTransactionCount(publisherSigner.address, "pending");
+                if (p <= l) break;
+                await sleep(300);
+              }
+              await sleep(1200);
+            } else {
+              await (hre as any).network.provider.send("evm_setAutomine", [true]);
+            }
+          }
+          if (rpcProxy) rpcProxy.setFault({ refuseConnections: false, dropConnections: false, dropSendRawTx: false, latencyMs: 0 });
 
-        verificationQueries.push({
-          runId,
-          queryId: `Q-FRESH-${runId}-B0`,
-          batchId: refItem.signedManifest.manifest.logicalBatchId,
-          cacheMode: "FRESH_NETWORK",
-          retrievalLatencyMs: Number(retrievalMs.toFixed(3)),
-          localVerificationLatencyMs: Number((vEnd - vStart).toFixed(3)),
-          totalLatencyMs: Number((retrievalMs + (vEnd - vStart)).toFixed(3)),
-          evidenceAvailable: vReport.evidenceValid,
-          evidenceFresh: vReport.evidenceFresh,
-          authenticationResult: vReport.authStatus,
-          publicationResult: vReport.publicationStatus,
-          statusResult: vReport.revocationStatus,
-          evidenceBoundary: String(vReport.statusCoverage || vReport.evidenceSummary || "EVIDENCE_VALID"),
-        });
+          // Section 3.2 Controlled Post-Publication Retrieval Experiment:
+          // Publish a fresh reference batch cleanly, then inject read-path outage/omission/staleness and query!
+          await logManager.resetAll();
+          await logManager.clearAllFailures();
+          const refManifest = createBatchManifest({
+            issuerId,
+            institutionBatchNumber: globalBatchSeq++,
+            issuerAddress: issuerWallet.address,
+            issuerKeyVersion: 1,
+            merkleRoot: w4Roots[0].merkleRoot,
+            credentialCount: w4Roots[0].count,
+          });
+          const refSigned = await signBatchManifest(refManifest, issuerWallet);
 
-        // Sample container cgroups for this run
-        const cgroups = await sampleContainerCgroups(["besu-node", "log-c1", "log-c2"]);
-        for (const [cName, stats] of Object.entries(cgroups)) {
-          resourceMeasurements.push({
-            runId,
+          if (arch === "C1") {
+            await (await publisherC12.publishToC1(refSigned)).settle();
+          } else if (arch === "C2") {
+            await (await publisherC12.publishToC2(refSigned)).settle();
+          } else {
+            await (await publisherD.publishToD(refSigned)).settle();
+          }
+
+          let readAdapter: RegistryRetrievalAdapter = registryAdapter;
+          if (intervention.id === "C1_SOLE_LOG_UNAVAILABLE") {
+            await logManager.logC1.setFailureOptions({ unavailable: true });
+          } else if (intervention.id === "C1_SOLE_LOG_OMISSION") {
+            await logManager.logC1.setFailureOptions({ staleCheckpointAgeSec: 600 });
+          } else if (intervention.id === "C2_ONE_LOG_UNAVAILABLE") {
+            await logManager.logC2A.setFailureOptions({ unavailable: true });
+          } else if (intervention.id === "C2_ONE_LOG_OMISSION") {
+            await logManager.logC2A.setFailureOptions({ readOmitProof: true, readOmitStatus: true });
+          } else if (intervention.id === "D_ENDPOINT_UNAVAILABLE") {
+            if (rpcProxy) {
+              rpcProxy.setFault({ refuseConnections: true });
+              const proxyProvider = new ethers.JsonRpcProvider("http://127.0.0.1:8547", undefined, {
+                staticNetwork: ethers.Network.from(1337),
+                pollingInterval: 50,
+              });
+              const proxyContract = new ethers.Contract(contractAddress, registryContract.interface, proxyProvider);
+              readAdapter = new RegistryRetrievalAdapter(proxyContract, proxyProvider, 1);
+            } else {
+              readAdapter = {
+                readEvidence: async () => { throw new Error("RPC read endpoint UNAVAILABLE"); },
+              } as any;
+            }
+          } else if (intervention.id === "D_PROCESSING_DELAYED") {
+            if (rpcProxy) {
+              rpcProxy.setFault({ latencyMs: 2500 });
+              const proxyProvider = new ethers.JsonRpcProvider("http://127.0.0.1:8547", undefined, {
+                staticNetwork: ethers.Network.from(1337),
+                pollingInterval: 50,
+              });
+              const proxyContract = new ethers.Contract(contractAddress, registryContract.interface, proxyProvider);
+              readAdapter = new RegistryRetrievalAdapter(proxyContract, proxyProvider, 1);
+            } else {
+              readAdapter = { readEvidence: async () => null } as any;
+            }
+          }
+
+          const failRetriever = new EvidenceRetriever(logManager, readAdapter);
+          const { evidence: failEv, retrievalMs: failRetMs } = await failRetriever.fetch(arch, refSigned);
+          const fvStart = performance.now();
+          const fvReport = verifier.verifyCertificate({
+            certificate: w4Roots[0].firstCert,
+            merkleProof: w4Roots[0].firstProof,
+            signedManifest: refSigned,
+            evidence: failEv,
             architecture: arch,
-            component: cName,
-            metricName: "CGROUP_CPU_PERCENT",
-            value: stats.cpuPercentage,
-            unit: "PERCENT",
-            measurementBoundary: "CONTAINER_CGROUP",
           });
-          resourceMeasurements.push({
-            runId,
-            architecture: arch,
-            component: cName,
-            metricName: "CGROUP_MEMORY_BYTES",
-            value: stats.memoryUsageBytes,
-            unit: "BYTES",
-            measurementBoundary: "CONTAINER_CGROUP",
-          });
-          resourceMeasurements.push({
-            runId,
-            architecture: arch,
-            component: cName,
-            metricName: "CGROUP_NET_INPUT_BYTES",
-            value: stats.netInputBytes,
-            unit: "BYTES",
-            measurementBoundary: "CONTAINER_CGROUP",
-          });
-        }
+          const fvLocalMs = performance.now() - fvStart;
 
-        if (arch === "D") {
-          resourceMeasurements.push({
+          verificationQueries.push({
             runId,
-            architecture: "D",
-            component: "SMART_CONTRACT",
-            metricName: "TOTAL_GAS_USED",
-            value: Number(totalGasForRun),
-            unit: "GAS",
-            measurementBoundary: "FINALIZED_BLOCK_RECEIPT",
+            queryId: `Q-FAIL-${runId}-B0`,
+            batchId: refSigned.manifest.logicalBatchId,
+            cacheMode: "FRESH_NETWORK",
+            retrievalLatencyMs: Number(failRetMs.toFixed(3)),
+            localVerificationLatencyMs: Number(fvLocalMs.toFixed(3)),
+            totalLatencyMs: Number((failRetMs + fvLocalMs).toFixed(3)),
+            evidenceAvailable: failEv !== null,
+            evidenceFresh: fvReport.evidenceFresh,
+            authenticationResult: fvReport.authStatus,
+            publicationResult: fvReport.publicationStatus,
+            statusResult: fvReport.revocationStatus,
+            evidenceBoundary: String(fvReport.details.checkpointOrBlock ?? "UNAVAILABLE"),
           });
-          resourceMeasurements.push({
-            runId,
-            architecture: "D",
-            component: "SMART_CONTRACT",
-            metricName: "CALLDATA_BYTES",
-            value: totalCalldataForRun,
-            unit: "BYTES",
-            measurementBoundary: "MEASURED_TRANSACTION_PAYLOAD",
-          });
-          resourceMeasurements.push({
-            runId,
-            architecture: "D",
-            component: "SMART_CONTRACT",
-            metricName: "EVENT_BYTES",
-            value: totalEventBytesForRun,
-            unit: "BYTES",
-            measurementBoundary: "MEASURED_LOG_EMISSION",
-          });
+
+          if (rpcProxy) rpcProxy.setFault({ refuseConnections: false, dropConnections: false, dropSendRawTx: false, latencyMs: 0 });
+          await logManager.resetAll();
+          await logManager.clearAllFailures();
         }
       }
+    } finally {
+      if (rpcProxy) await rpcProxy.stop();
     }
-  }
-
-  // 8. Execute Phase 2: Failure Interventions on W4
-  console.log(`\n================================================================================`);
-  console.log(`PHASE 2: Failure Interventions (W4: 10,000 Certs, K=1,000, B=10 across 10 Reps)`);
-  console.log(`================================================================================`);
-
-  const w4 = WORKLOAD_MATRIX.find((w) => w.id === "W4")!;
-  const w4Certs = generateWorkloadCertificates(w4.N, issuerId);
-  const w4Batches: Array<{ signedManifest: SignedBatchManifest; firstCert: any; firstProof: any }> = [];
-
-  for (let b = 0; b < w4.B; b++) {
-    const bCerts = w4Certs.slice(b * w4.K, (b + 1) * w4.K);
-    const bLeaves = bCerts.map((c) => hashCertificateLeaf(c));
-    const tree = new MerkleTree(bLeaves);
-    const manifest = createBatchManifest({
-      issuerId,
-      institutionBatchNumber: 500 + b,
-      issuerAddress: issuerWallet.address,
-      issuerKeyVersion: 1,
-      merkleRoot: tree.getRoot(),
-      credentialCount: bCerts.length,
-    });
-    w4Batches.push({
-      signedManifest: await signBatchManifest(manifest, issuerWallet),
-      firstCert: bCerts[0],
-      firstProof: tree.getProof(0),
-    });
-  }
-
-  for (const intervention of FAILURE_INTERVENTIONS) {
-    console.log(`--> Executing Intervention: ${intervention.id} (${intervention.desc})...`);
-
-    for (let rep = 1; rep <= REPETITIONS; rep++) {
-      const runId = `RUN-FAIL-${intervention.id}-REP${rep}`;
-      const arch = intervention.arch as "C1" | "C2" | "D";
-
-      // Configure fault
-      if (intervention.id === "C1_SOLE_LOG_UNAVAILABLE") {
-        logManager.configureC1Failure({ unavailable: true });
-      } else if (intervention.id === "C1_SOLE_LOG_OMISSION") {
-        logManager.configureC1Failure({ acknowledgeButOmit: true, staleCheckpointAgeSec: 600 });
-      } else if (intervention.id === "C2_ONE_LOG_UNAVAILABLE") {
-        logManager.configureC2Logs({ LOG_C2_ALPHA: { unavailable: true } });
-      } else if (intervention.id === "C2_ONE_LOG_OMISSION") {
-        logManager.configureC2Logs({ LOG_C2_ALPHA: { readOmitProof: true, readOmitStatus: true } });
-      }
-
-      let customPublisher = publisher;
-      if (intervention.id === "D_ENDPOINT_UNAVAILABLE") {
-        const faultRunner = createFaultInjectingRunner(publisherSigner, { submitUnavailable: true });
-        customPublisher = new IndependentPublisher(logManager);
-        customPublisher.setRegistry(registryContract.connect(faultRunner as any) as any, registryAdapter, provider);
-        customPublisher.setValidator(verifier);
-      } else if (intervention.id === "D_PROCESSING_DELAYED") {
-        // On Besu, block production takes 1000ms. Setting deadlineMs to 300ms guarantees
-        // consensus confirmation will exceed deadline within the window, triggering late observation without evm_mine.
-        const delayedDeadline = besuOnline ? 300 : 1000;
-        customPublisher = new IndependentPublisher(logManager, {
-          deadlineMs: delayedDeadline,
-          lateObservationWindowMs: 6000,
-          pollIntervalMs: besuOnline ? 50 : 5,
-        });
-        customPublisher.setRegistry(registryContract.connect(publisherSigner) as any, registryAdapter, provider);
-        customPublisher.setValidator(verifier);
-        if (!besuOnline) {
-          customPublisher.hooks.afterSubmit = () => {
-            setTimeout(async () => {
-              try {
-                if (provider.send) await provider.send("evm_mine", []);
-              } catch {}
-            }, 1200);
-          };
-        }
-      }
-
-      for (let b = 0; b < w4Batches.length; b++) {
-        const item = w4Batches[b];
-        let pubRes: any;
-        if (arch === "C1") {
-          pubRes = await customPublisher.publishToC1(item.signedManifest);
-        } else if (arch === "C2") {
-          pubRes = await customPublisher.publishToC2(item.signedManifest);
-        } else {
-          pubRes = await customPublisher.publishToD(item.signedManifest);
-        }
-
-        const failBoundaryStr = arch === "D"
-          ? (pubRes.d?.blockNumber ? `BLOCK_${pubRes.d.blockNumber}` : "BLOCK_UNCONFIRMED")
-          : (arch === "C1" ? "TREE_CHECKPOINT" : "QUORUM_2_OF_3");
-
-        publicationTrials.push({
-          runId,
-          architecture: arch,
-          scenario: intervention.id,
-          N: w4.N,
-          K: w4.K,
-          B: w4.B,
-          batchId: item.signedManifest.manifest.logicalBatchId,
-          submissionTime: Number(pubRes.submissionMs.toFixed(2)),
-          firstAcceptanceTime: pubRes.firstAcceptanceMs ? Number(pubRes.firstAcceptanceMs.toFixed(2)) : null,
-          quorumAcceptanceTime: pubRes.quorumAcceptanceMs ? Number(pubRes.quorumAcceptanceMs.toFixed(2)) : null,
-          evidenceCompletionTime: pubRes.evidenceCompletionMs ? Number(pubRes.evidenceCompletionMs.toFixed(2)) : null,
-          outcome: pubRes.outcome,
-          attemptCount: pubRes.attemptsAtResult || pubRes.attempts.length || 1,
-          supportingLogIds: (pubRes.supportingLogIds || []).join(";"),
-          evidenceBoundary: failBoundaryStr,
-        });
-      }
-
-      // Reset faults after repetition
-      await logManager.resetAll();
-    }
-  }
   } // End if (!phase3Only)
 
-  // 9. Correctness Tests (Section 5)
+  // 9. Phase 3: Correctness & Safe Uncertainty Suite (TC-1 to TC-8)
   console.log(`\n================================================================================`);
   console.log(`PHASE 3: Correctness & Safe Uncertainty Test Suite (8 Targeted Test Cases)`);
   console.log(`================================================================================`);
 
-  // Generate dedicated test batch for Phase 3
+  await logManager.resetAll();
+  await logManager.clearAllFailures();
+
   const tcCerts = generateWorkloadCertificates(10, issuerId);
   const tcLeaves = tcCerts.map((c) => hashCertificateLeaf(c));
   const tcTree = new MerkleTree(tcLeaves);
   const tcManifest = createBatchManifest({
     issuerId,
-    institutionBatchNumber: 8888,
+    institutionBatchNumber: globalBatchSeq++,
     issuerAddress: issuerWallet.address,
     issuerKeyVersion: 1,
     merkleRoot: tcTree.getRoot(),
@@ -591,17 +880,16 @@ export async function runAllBenchmarks() {
     firstProof: tcTree.getProof(0),
   };
 
-  // ---------------- TC-1: Unmodified certificate ----------------
-  await publisher.publishToC1(tcBatchItem.signedManifest);
-  const retC1 = new EvidenceRetriever(logManager, registryAdapter);
-  const evC1 = await retC1.fetch("C1", tcBatchItem.signedManifest);
+  // TC-1: Unmodified certificate
+  await (await publisherC12.publishToC1(tcBatchItem.signedManifest)).settle();
+  const retAll = new EvidenceRetriever(logManager, registryAdapter);
+  const evC1 = await retAll.fetch("C1", tcBatchItem.signedManifest);
   const r1 = verifier.verifyCertificate({
     certificate: tcBatchItem.firstCert,
     merkleProof: tcBatchItem.firstProof,
     signedManifest: tcBatchItem.signedManifest,
     evidence: evC1.evidence,
   });
-
   correctnessTests.push({
     testId: "TC-1",
     description: "Unmodified certificate with sufficient publication evidence",
@@ -615,7 +903,7 @@ export async function runAllBenchmarks() {
     passed: r1.authStatus === "AUTHENTIC" && r1.publicationStatus === "PUBLISHED" && r1.isVerified,
   });
 
-  // ---------------- TC-2: Modified certificate ----------------
+  // TC-2: Modified certificate
   const tamperedCert = { ...tcBatchItem.firstCert, studentName: "Tampered Name" };
   const r2 = verifier.verifyCertificate({
     certificate: tamperedCert,
@@ -623,7 +911,6 @@ export async function runAllBenchmarks() {
     signedManifest: tcBatchItem.signedManifest,
     evidence: evC1.evidence,
   });
-
   correctnessTests.push({
     testId: "TC-2",
     description: "Modified certificate claim",
@@ -637,7 +924,7 @@ export async function runAllBenchmarks() {
     passed: !r2.isVerified && r2.authStatus === "NOT_AUTHENTIC",
   });
 
-  // ---------------- TC-3: Invalid Merkle proof ----------------
+  // TC-3: Invalid Merkle proof
   const invalidProof = {
     ...tcBatchItem.firstProof,
     proof: [{ position: "left" as const, data: "0x" + "11".repeat(32) }],
@@ -661,7 +948,7 @@ export async function runAllBenchmarks() {
     passed: !r3.isVerified && r3.authStatus === "NOT_AUTHENTIC",
   });
 
-  // ---------------- TC-4: Invalid institution signature ----------------
+  // TC-4: Invalid institution signature
   const invalidSigManifest = {
     ...tcBatchItem.signedManifest,
     institutionSignature: "0x" + "11".repeat(65),
@@ -682,10 +969,10 @@ export async function runAllBenchmarks() {
     observedPublication: r4.publicationStatus,
     expectedStatus: "STATUS_UNKNOWN",
     observedStatus: r4.revocationStatus,
-    passed: !r4.isVerified && r4.authStatus === "NOT_AUTHENTIC",
+    passed: !r4.isVerified && r4.authStatus === "NOT_AUTHENTIC" && r4.publicationStatus === "INSUFFICIENT_EVIDENCE",
   });
 
-  // ---------------- TC-5: Unavailable publication evidence ----------------
+  // TC-5: Unavailable publication evidence
   const r5 = verifier.verifyCertificate({
     certificate: tcBatchItem.firstCert,
     merkleProof: tcBatchItem.firstProof,
@@ -706,9 +993,9 @@ export async function runAllBenchmarks() {
     passed: !r5.isVerified && r5.authStatus === "AUTHENTIC" && r5.publicationStatus === "INSUFFICIENT_EVIDENCE",
   });
 
-  // ---------------- TC-6: Genuinely signed stale checkpoint (>300s) ----------------
+  // TC-6: Genuinely signed stale checkpoint (>300s)
   await logManager.logC1.setFailureOptions({ staleCheckpointAgeSec: 600 });
-  const evC1Stale = await retC1.fetch("C1", tcBatchItem.signedManifest);
+  const evC1Stale = await retAll.fetch("C1", tcBatchItem.signedManifest);
   await logManager.logC1.clearFailureOptions();
   const r6 = verifier.verifyCertificate({
     certificate: tcBatchItem.firstCert,
@@ -729,14 +1016,27 @@ export async function runAllBenchmarks() {
     passed: !r6.isVerified && r6.publicationStatus === "STALE_EVIDENCE",
   });
 
-  // ---------------- TC-7: Verified institution-authorized revocation ----------------
-  await publisher.publishToD(tcBatchItem.signedManifest);
-  const revokeTx = await (registryContract.connect(deployerSigner) as any)["revokeBatch(bytes32,string)"](
-    tcBatchItem.signedManifest.manifest.batchContentId,
-    "Administrative correction"
+  // TC-7: Domain-separated institution-authorized relayed revocation on live Besu
+  await (await publisherD.publishToD(tcBatchItem.signedManifest)).settle();
+  const signedRev = await signRevocation(
+    {
+      logicalBatchId: tcBatchItem.signedManifest.manifest.logicalBatchId,
+      batchContentId: tcBatchItem.signedManifest.manifest.batchContentId,
+      issuerAddress: issuerWallet.address,
+      reason: "Administrative correction",
+      revokedAt: Math.floor(Date.now() / 1000),
+    },
+    issuerWallet
+  );
+  const revokeTx = await (registryContract.connect(publisherSigner) as any)["revokeBatch(bytes32,bytes32,uint64,string,bytes)"](
+    signedRev.logicalBatchId,
+    signedRev.batchContentId,
+    signedRev.revokedAt,
+    signedRev.reason,
+    signedRev.signature
   );
   await revokeTx.wait(1);
-  const evDRevoked = await retC1.fetch("D", tcBatchItem.signedManifest);
+  const evDRevoked = await retAll.fetch("D", tcBatchItem.signedManifest);
   const r7 = verifier.verifyCertificate({
     certificate: tcBatchItem.firstCert,
     merkleProof: tcBatchItem.firstProof,
@@ -745,7 +1045,7 @@ export async function runAllBenchmarks() {
   });
   correctnessTests.push({
     testId: "TC-7",
-    description: "Verified institution-authorized revocation",
+    description: "Verified institution-authorized domain-separated revocation",
     architecture: "D",
     expectedResult: "AUTHENTIC",
     observedResult: r7.authStatus,
@@ -756,10 +1056,10 @@ export async function runAllBenchmarks() {
     passed: !r7.isVerified && r7.revocationStatus === "REVOKED_AS_OF_EVIDENCE",
   });
 
-  // ---------------- TC-8: C2 issuance with 1 log down (Safe Uncertainty) ----------------
-  await publisher.publishToC2(tcBatchItem.signedManifest);
+  // TC-8: C2 issuance with 1 log down (Safe Uncertainty)
+  await (await publisherC12.publishToC2(tcBatchItem.signedManifest)).settle();
   await logManager.logC2A.setFailureOptions({ unavailable: true });
-  const evC2Safe = await retC1.fetch("C2", tcBatchItem.signedManifest);
+  const evC2Safe = await retAll.fetch("C2", tcBatchItem.signedManifest);
   const r8 = verifier.verifyCertificate({
     certificate: tcBatchItem.firstCert,
     merkleProof: tcBatchItem.firstProof,
@@ -817,7 +1117,7 @@ export async function runAllBenchmarks() {
         ].join(",")
       ),
     ];
-    fs.writeFileSync(path.join(outDir, "publication_trials.csv"), trialCsvLines.join("\n"), "utf-8");
+    fs.writeFileSync(path.join(outDir, "publication_trials.csv"), trialCsvLines.join("\n"), "utf8");
     console.log(`  ✓ Written results/publication_trials.csv (${publicationTrials.length} rows)`);
 
     // 2. verification_queries.csv
@@ -841,7 +1141,7 @@ export async function runAllBenchmarks() {
         ].join(",")
       ),
     ];
-    fs.writeFileSync(path.join(outDir, "verification_queries.csv"), queryCsvLines.join("\n"), "utf-8");
+    fs.writeFileSync(path.join(outDir, "verification_queries.csv"), queryCsvLines.join("\n"), "utf8");
     console.log(`  ✓ Written results/verification_queries.csv (${verificationQueries.length} rows)`);
 
     // 3. resource_measurements.csv
@@ -851,10 +1151,124 @@ export async function runAllBenchmarks() {
         [m.runId, m.architecture, m.component, m.metricName, m.value, m.unit, `"${m.measurementBoundary}"`].join(",")
       ),
     ];
-    fs.writeFileSync(path.join(outDir, "resource_measurements.csv"), resCsvLines.join("\n"), "utf-8");
-    console.log(`  ✓ Written results/resource_measurements.csv (${resourceMeasurements.length} rows with cgroups populated)`);
+    fs.writeFileSync(path.join(outDir, "resource_measurements.csv"), resCsvLines.join("\n"), "utf8");
+    console.log(`  ✓ Written results/resource_measurements.csv (${resourceMeasurements.length} rows)`);
 
-    // 5. run_config.json
+    // 4. correctness_tests.csv
+    const corrCsvLines = [
+      "test_case_id,description,architecture,expected_auth,observed_auth,expected_pub,observed_pub,expected_status,observed_status,pass_fail",
+      ...correctnessTests.map((c) =>
+        [
+          c.testId,
+          `"${c.description}"`,
+          c.architecture,
+          c.expectedResult,
+          c.observedResult,
+          c.expectedPublication,
+          c.observedPublication,
+          c.expectedStatus,
+          c.observedStatus,
+          c.passed ? "PASS" : "FAIL",
+        ].join(",")
+      ),
+    ];
+    fs.writeFileSync(path.join(outDir, "correctness_tests.csv"), corrCsvLines.join("\n"), "utf8");
+    console.log(`  ✓ Written results/correctness_tests.csv (${correctnessTests.length} tests)`);
+
+    // 5. publication_traces.json
+    fs.writeFileSync(path.join(outDir, "publication_traces.json"), JSON.stringify(publicationTraces, null, 2), "utf8");
+    console.log(`  ✓ Written results/publication_traces.json (${publicationTraces.length} traces)`);
+
+    // 6. statistical_summary.json
+    const statisticalSummary: Record<string, any> = {
+      specVersion: "2026-10-04",
+      generatedAt: new Date().toISOString(),
+      workloads: {},
+      failureScenarios: {},
+    };
+    for (const wDef of WORKLOAD_MATRIX) {
+      statisticalSummary.workloads[wDef.id] = {};
+      for (const arch of ["C1", "C2", "D"]) {
+        const trials = publicationTrials.filter(
+          (t) => t.scenario === "NORMAL_OPERATION" && t.N === wDef.N && t.K === wDef.K && t.architecture === arch
+        );
+        const successes = trials.filter((t) => t.outcome === "SUCCESS");
+        const latencies = successes
+          .map((t) => (t.evidenceCompletionTime !== null ? t.evidenceCompletionTime - t.submissionTime : null))
+          .filter((v): v is number => v !== null)
+          .sort((a, b) => a - b);
+
+        const runMeans: number[] = [];
+        for (let rep = 1; rep <= REPETITIONS; rep++) {
+          const runTrials = successes.filter((t) => t.runId === `RUN-NORM-${wDef.id}-${arch}-REP${rep}`);
+          if (runTrials.length > 0) {
+            runMeans.push(runTrials.reduce((acc, t) => acc + (t.evidenceCompletionTime! - t.submissionTime), 0) / runTrials.length);
+          }
+        }
+        const runMean = runMeans.length > 0 ? runMeans.reduce((a, b) => a + b, 0) / runMeans.length : 0;
+        const runVar = runMeans.length > 1 ? runMeans.reduce((acc, val) => acc + Math.pow(val - runMean, 2), 0) / (runMeans.length - 1) : 0;
+        const runStdDev = Math.sqrt(runVar);
+        const margin = runMeans.length > 1 ? (2.262 * runStdDev) / Math.sqrt(runMeans.length) : 0;
+
+        statisticalSummary.workloads[wDef.id][arch] = {
+          totalTrials: trials.length,
+          successTrials: successes.length,
+          successRatePct: trials.length > 0 ? (successes.length / trials.length) * 100 : 0,
+          latencyMs: {
+            mean: parseFloat(runMean.toFixed(3)),
+            stdDev: parseFloat(runStdDev.toFixed(3)),
+            ci95: [parseFloat((runMean - margin).toFixed(3)), parseFloat((runMean + margin).toFixed(3))],
+            median: latencies.length > 0 ? parseFloat(latencies[Math.floor(latencies.length * 0.5)].toFixed(3)) : 0,
+            p95: latencies.length > 0 ? parseFloat(latencies[Math.floor(latencies.length * 0.95)].toFixed(3)) : 0,
+          },
+        };
+      }
+    }
+
+    for (const intervention of FAILURE_INTERVENTIONS) {
+      const trials = publicationTrials.filter((t) => t.scenario === intervention.id);
+      const queries = verificationQueries.filter((q) => q.runId.includes(intervention.id));
+      statisticalSummary.failureScenarios[intervention.id] = {
+        architecture: intervention.arch,
+        description: intervention.desc,
+        publicationTrialCount: trials.length,
+        outcomes: {
+          SUCCESS: trials.filter((t) => t.outcome === "SUCCESS").length,
+          TIMEOUT: trials.filter((t) => t.outcome === "TIMEOUT").length,
+          REJECTED: trials.filter((t) => t.outcome === "REJECTED").length,
+          INFRASTRUCTURE_ERROR: trials.filter((t) => t.outcome === "INFRASTRUCTURE_ERROR").length,
+          INSUFFICIENT_EVIDENCE: trials.filter((t) => t.outcome === "INSUFFICIENT_EVIDENCE").length,
+        },
+        retrievalQueryCount: queries.length,
+        retrievalOutcome: {
+          evidenceAvailable: queries.filter((q) => q.evidenceAvailable).length,
+          evidenceFresh: queries.filter((q) => q.evidenceFresh).length,
+          publishedCount: queries.filter((q) => q.publicationResult === "PUBLISHED").length,
+          staleCount: queries.filter((q) => q.publicationResult === "STALE_EVIDENCE").length,
+          insufficientCount: queries.filter((q) => q.publicationResult === "INSUFFICIENT_EVIDENCE").length,
+        },
+      };
+    }
+    fs.writeFileSync(path.join(outDir, "statistical_summary.json"), JSON.stringify(statisticalSummary, null, 2), "utf8");
+    console.log(`  ✓ Written results/statistical_summary.json`);
+
+    // 7. run_config.json with companion hashes
+    const companionFiles = [
+      "publication_trials.csv",
+      "verification_queries.csv",
+      "resource_measurements.csv",
+      "correctness_tests.csv",
+      "publication_traces.json",
+      "statistical_summary.json",
+    ];
+    const companionArtifactHashes: Record<string, string> = {};
+    for (const cf of companionFiles) {
+      const fPath = path.join(outDir, cf);
+      if (fs.existsSync(fPath)) {
+        companionArtifactHashes[cf] = crypto.createHash("sha256").update(fs.readFileSync(fPath)).digest("hex");
+      }
+    }
+
     const runConfig = {
       specVersion: "2026-10-04",
       researchScopeAuthority: "Academic_Certificate_Verification_Frozen_Research_Plan.md",
@@ -872,44 +1286,58 @@ export async function runAllBenchmarks() {
         rpcEndpoint: besuRpcUrl,
         contractAddress,
       },
+      quorumRequirement: "2-of-3",
+      retryPolicy: {
+        maxAttempts: 3,
+        deadlineMs: 1000,
+        dDeadlineMs: dConfig.deadlineMs,
+        initialBackoffMs: 10,
+        backoffMultiplier: 2,
+      },
+      warmup: {
+        count: 3,
+        workload: "did:edu:univeri-testbed (3 batches across C1, C2, D)",
+        purpose: "Prime EVM JIT, JSON serializers, and Besu block pipeline",
+      },
+      executionOrderSchedule: Array.from({ length: REPETITIONS }, (_, i) => {
+        const offset = i % 3;
+        return {
+          repetition: i + 1,
+          order: [architectures[offset], architectures[(offset + 1) % 3], architectures[(offset + 2) % 3]],
+        };
+      }),
+      fixed50kInput: {
+        issuerId,
+        issuerAddress: issuerWallet.address,
+        datasetHash: fixed50kDatasetHash,
+      },
+      statisticalMethod: "Student's t-distribution on run-level repetition means + Clopper-Pearson binomial 95% CI",
       cgroupResourceCollection: true,
       totalWorkloadRuns: 240,
       totalScheduledBatchTrials: publicationTrials.length,
+      companionArtifactHashes,
       timestamp: new Date().toISOString(),
     };
-    fs.writeFileSync(path.join(outDir, "run_config.json"), JSON.stringify(runConfig, null, 2), "utf-8");
+    fs.writeFileSync(path.join(outDir, "run_config.json"), JSON.stringify(runConfig, null, 2), "utf8");
     console.log(`  ✓ Written results/run_config.json`);
 
-    fs.writeFileSync(path.join(outDir, "publication_traces.json"), JSON.stringify(publicationTraces, null, 2), "utf-8");
-    console.log(`  ✓ Written results/publication_traces.json (${publicationTraces.length} traces)`);
-  }
-
-  // 4. correctness_tests.csv (always updated)
-  const corrCsvLines = [
-    "test_id,description,architecture,expected_auth,observed_auth,expected_pub,observed_pub,expected_status,observed_status,passed",
-    ...correctnessTests.map((c) =>
-      [
-        c.testId,
-        `"${c.description}"`,
-        c.architecture,
-        c.expectedResult,
-        c.observedResult,
-        c.expectedPublication,
-        c.observedPublication,
-        c.expectedStatus,
-        c.observedStatus,
-        c.passed ? "PASS" : "FAIL",
-      ].join(",")
-    ),
-  ];
-  fs.writeFileSync(path.join(outDir, "correctness_tests.csv"), corrCsvLines.join("\n"), "utf-8");
-  console.log(`  ✓ Written results/correctness_tests.csv (${correctnessTests.length} tests)`);
-
-  if (fs.existsSync(path.join(outDir, "run_config.json")) && fs.existsSync(path.join(outDir, "publication_trials.csv"))) {
     console.log("\n================================================================================");
     console.log("Auditing results directory via validateArtifacts()...");
     console.log("================================================================================");
-    validateArtifacts(outDir);
+    const audit = validateArtifacts(outDir);
+    console.log(`Overall Audit Passed: ${audit.overallPassed}`);
+    if (!audit.overallPassed) {
+      console.error("Audit Errors:", audit.validationErrors);
+      process.exitCode = 1;
+    }
+  } else {
+    const corrCsvLines = [
+      "test_case_id,description,architecture,expected_auth,observed_auth,expected_pub,observed_pub,expected_status,observed_status,pass_fail",
+      ...correctnessTests.map((c) =>
+        [c.testId, `"${c.description}"`, c.architecture, c.expectedResult, c.observedResult, c.expectedPublication, c.observedPublication, c.expectedStatus, c.observedStatus, c.passed ? "PASS" : "FAIL"].join(",")
+      ),
+    ];
+    fs.writeFileSync(path.join(outDir, "correctness_tests.csv"), corrCsvLines.join("\n"), "utf8");
   }
 
   console.log("\n================================================================================");
@@ -918,5 +1346,8 @@ export async function runAllBenchmarks() {
 }
 
 if (process.argv[1]?.includes("run-all-benchmarks")) {
-  runAllBenchmarks().catch(console.error);
+  runAllBenchmarks().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
 }

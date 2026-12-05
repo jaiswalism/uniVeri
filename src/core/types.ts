@@ -100,7 +100,7 @@ export interface LogInclusionProof {
 
 /**
  * Issuer-signed revocation event (appended to transparency logs as a separate entry kind)
- * signature = EIP-191 signMessage(keccak256(abi.encode(logicalBatchId, batchContentId, issuerAddress, revokedAt, keccak256(reason))))
+ * signature = EIP-191 signMessage(keccak256(abi.encode(REVOKE_SCHEMA, logicalBatchId, batchContentId, issuerAddress, revokedAt, keccak256(reason))))
  */
 export interface SignedRevocation {
   logicalBatchId: string;
